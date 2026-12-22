@@ -44,7 +44,7 @@ local drawTriangle = Immediate.FilledTriangle
 
 local DEFAULT_FONT: number = 1 -- Drawing.Fonts.System
 -- true: FilledRectangle(top_left, bottom_right); false: FilledRectangle(top_left, size)
-local RECT_CORNERS = true
+local RECT_CORNERS = false
 
 local T = table.freeze({
 	Bg = Color3.fromRGB(15, 15, 17),
