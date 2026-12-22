@@ -1,0 +1,1099 @@
+--!strict
+--!optimize 2
+--[[ IAMPR1MEESP 1.0: modular ESP for Madium (DrawingImmediate + Highlight). Pairs with IAMPR1MEUI.
+local ESP = loadstring(game:HttpGet("<raw url>"))()
+local esp = ESP.new({ Flags = ui.Flags }) -- Flags, Prefix ("ESP_"), ZIndex (90), Font, Defaults = { Box = true, ... }
+esp:addPlayers()                          -- all players except local; follows joins/leaves/respawns
+esp:start()                               -- PreRender update + paint; or call esp:update() yourself and esp:render() once
+esp:menu(ui:tab("ESP"))                   -- ready-made IAMPR1MEUI controls bound to Flags
+esp:unload()
+
+esp:addFolder(workspace.Mobs, { Deep = false, Color = Color3.fromRGB(244, 114, 182) }) -- Models/BaseParts + overrides
+esp:add(model, { Name = "BOSS", Bones = false })  -- single target; esp:remove(model) / esp:remove(player)
+esp:set("BoxMode", "Corner")                      -- esp:get("BoxMode")
+
+Flags (Prefix + name): Enabled, TeamCheck, TeamColor, Box, BoxMode ("3D"|"2D"|"Corner"), Health,
+  HealthPos ("Left"|"Top"|"Bottom"), Badges, Weapon, Skeleton, Chams, Fade, MaxDistance (studs)
+
+Overrides: in ESP.new (global) or add/addFolder/addPlayers (per source). t = target record (t.Model, t.Player, t.Root)
+  GetCharacter(player) -> Model?            GetRoot(model, t) -> BasePart?
+  GetHealth(model, t) -> health, max        IsAlive(model, t) -> bool
+  GetName(model, t) -> string               GetWeapon(model, t) -> string?
+  IsTeammate(model, t) -> bool              GetColor(model, t) -> Color3?
+  Filter(model, t) -> bool                  GetBox(model, t) -> CFrame, Vector3
+  Name, Color                               -- static values
+  Bones = false | { {"A", "B"} } | fn(model, t)  -- end: name, BasePart, Attachment, Bone or {nameOrPart, Vector3}
+  auto skeleton: R15, R6, skinned Bone meshes, Motor6D rigs
+
+Tuning (ESP.new or per source): FadeStart 120, FadeEnd 600, FadeMin 0.22, DetailDistance 250 (no skeleton/weapon
+  beyond), CompactDistance 500 (3D -> 2D, distance-only badge), Unit "m", UnitScale 1, FillTransparency 0.74,
+  OutlineTransparency 0.1
+Global only: MaxChams 30 (Roblox renders at most 31 Highlights), EnemyColor, FriendColor, NpcColor ]]
+
+local ESP: any = {}
+ESP.__index = ESP
+ESP.Version = "1.0.0-madium"
+
+local env: any = getfenv()
+local cloneRef: (any) -> any = env.cloneref or function(o: any): any
+	return o
+end
+local Players: any = cloneRef(game:GetService("Players"))
+local RunService: any = cloneRef(game:GetService("RunService"))
+local CoreGui: any = cloneRef(game:GetService("CoreGui"))
+local LocalPlayer: any = Players.LocalPlayer
+
+local vec2, vec3 = Vector2.new, Vector3.new
+local floor, max, min, clamp, exp, abs = math.floor, math.max, math.min, math.clamp, math.exp, math.abs
+
+local Immediate: any = env.DrawingImmediate
+local drawRect = Immediate.FilledRectangle
+local drawLine = Immediate.Line
+local drawQuad = Immediate.FilledQuad
+local drawCircle = Immediate.FilledCircle
+local drawText = Immediate.Text
+
+local DEFAULT_FONT = 1 -- Drawing.Fonts.System
+-- true: FilledRectangle(top_left, bottom_right); false: FilledRectangle(top_left, size)
+local RECT_CORNERS = false
+
+local T = table.freeze({
+	Bg = Color3.fromRGB(15, 15, 17),
+	Chip = Color3.fromRGB(23, 23, 26),
+	Line = Color3.fromRGB(36, 36, 43),
+	Sep = Color3.fromRGB(48, 48, 56),
+	Outline = Color3.fromRGB(10, 10, 13),
+	TextMain = Color3.fromRGB(245, 245, 247),
+	TextSub = Color3.fromRGB(212, 212, 220),
+	TextDim = Color3.fromRGB(142, 142, 152),
+	White = Color3.new(1, 1, 1),
+	Trail = Color3.fromRGB(248, 113, 113),
+	Enemy = Color3.fromRGB(140, 158, 255),
+	Friend = Color3.fromRGB(110, 231, 183),
+	Npc = Color3.fromRGB(244, 114, 182),
+})
+ESP.Theme = T
+
+local FLAG_DEFAULTS: { [string]: any } = {
+	Enabled = true, TeamCheck = false, TeamColor = false,
+	Box = true, BoxMode = "3D", Health = true, HealthPos = "Left",
+	Badges = true, Weapon = true, Skeleton = true, Chams = true,
+	Fade = true, MaxDistance = 2000,
+}
+
+local OPTION_DEFAULTS: { [string]: any } = {
+	FadeStart = 120, FadeEnd = 600, FadeMin = 0.22,
+	DetailDistance = 250, CompactDistance = 500,
+	Unit = "m", UnitScale = 1,
+	FillTransparency = 0.74, OutlineTransparency = 0.1,
+	MaxChams = 30,
+	EnemyColor = T.Enemy, FriendColor = T.Friend, NpcColor = T.Npc,
+}
+
+local BOX_EDGES = table.freeze({ 1, 2, 2, 3, 3, 4, 4, 1, 5, 6, 6, 7, 7, 8, 8, 5, 1, 5, 2, 6, 3, 7, 4, 8 })
+
+-- HP gradient (red -> yellow -> green), prebuilt so frames allocate no colors.
+local HP_COLORS: { Color3 } = {}
+do
+	local low = Color3.fromRGB(248, 113, 113)
+	local mid = Color3.fromRGB(250, 204, 21)
+	local high = Color3.fromRGB(74, 222, 128)
+	for i = 0, 100 do
+		local p = i / 100
+		HP_COLORS[i + 1] = if p < 0.5 then low:Lerp(mid, clamp((p - 0.15) / 0.35, 0, 1))
+			else mid:Lerp(high, clamp((p - 0.5) / 0.35, 0, 1))
+	end
+end
+
+-- Joints: { part name, vertical offset as a fraction of part height }
+local RIG_R15 = {
+	joints = {
+		Head = { "Head", 0 }, Neck = { "UpperTorso", 0.3 }, Pelvis = { "LowerTorso", 0 },
+		LS = { "LeftUpperArm", 0.3 }, LE = { "LeftLowerArm", 0.4 }, LH = { "LeftHand", 0 },
+		RS = { "RightUpperArm", 0.3 }, RE = { "RightLowerArm", 0.4 }, RH = { "RightHand", 0 },
+		LHip = { "LeftUpperLeg", 0.35 }, LK = { "LeftLowerLeg", 0.4 }, LF = { "LeftFoot", 0 },
+		RHip = { "RightUpperLeg", 0.35 }, RK = { "RightLowerLeg", 0.4 }, RF = { "RightFoot", 0 },
+	},
+	links = {
+		"Head", "Neck", "Neck", "Pelvis",
+		"Neck", "LS", "LS", "LE", "LE", "LH", "Neck", "RS", "RS", "RE", "RE", "RH",
+		"Pelvis", "LHip", "LHip", "LK", "LK", "LF", "Pelvis", "RHip", "RHip", "RK", "RK", "RF",
+	},
+}
+local RIG_R6 = {
+	joints = {
+		Head = { "Head", 0 }, Neck = { "Torso", 0.4 }, Pelvis = { "Torso", -0.45 },
+		LS = { "Left Arm", 0.35 }, LH = { "Left Arm", -0.5 }, RS = { "Right Arm", 0.35 }, RH = { "Right Arm", -0.5 },
+		LHip = { "Left Leg", 0.5 }, LF = { "Left Leg", -0.5 }, RHip = { "Right Leg", 0.5 }, RF = { "Right Leg", -0.5 },
+	},
+	links = {
+		"Head", "Neck", "Neck", "Pelvis", "Neck", "LS", "LS", "LH", "Neck", "RS", "RS", "RH",
+		"Pelvis", "LHip", "LHip", "LF", "Pelvis", "RHip", "RHip", "RF",
+	},
+}
+
+-- ───────────────────────── Text width ─────────────────────────
+
+local widthCache: { [string]: number } = {}
+local widthCount = 0
+
+local function textWidth(s: string, size: number): number
+	local units = widthCache[s]
+	if units == nil then
+		local sum = 0
+		for i = 1, #s do
+			local b = string.byte(s, i)
+			if b >= 0x80 and b < 0xC0 then
+				continue
+			end
+			local c = string.sub(s, i, i)
+			if string.find("iIl.,:;'|!", c, 1, true) then
+				sum += 0.28
+			elseif string.find("fjrt()[] ", c, 1, true) then
+				sum += 0.34
+			elseif string.find("mwMW", c, 1, true) then
+				sum += 0.82
+			elseif b >= 65 and b <= 90 then
+				sum += 0.64
+			else
+				sum += 0.52
+			end
+		end
+		if widthCount >= 512 then
+			table.clear(widthCache)
+			widthCount = 0
+		end
+		widthCache[s] = sum
+		widthCount += 1
+		units = sum
+	end
+	return (units :: number) * size
+end
+
+-- ───────────────────────── Command buffer ─────────────────────────
+-- update() records primitives; the paint callback only replays them.
+
+local K_RECT, K_LINE, K_TEXT, K_DOT, K_QUAD = 1, 2, 3, 4, 5
+
+local function newBuffer(): any
+	return { n = 0, kind = {}, a = {}, b = {}, c = {}, d = {}, color = {}, alpha = {}, num = {}, text = {} }
+end
+
+local B: any = nil -- buffer being recorded
+local ALPHA = 1 -- distance fade of the current target
+
+local function push(kind: number, a: any, color: Color3, opacity: number): number
+	local i = B.n + 1
+	B.n = i
+	B.kind[i] = kind
+	B.a[i] = a
+	B.color[i] = color
+	B.alpha[i] = opacity * ALPHA
+	return i
+end
+
+local function rect(x: number, y: number, w: number, h: number, color: Color3, opacity: number, rounding: number): ()
+	if w <= 0 or h <= 0 then
+		return
+	end
+	local i = push(K_RECT, vec2(x, y), color, opacity)
+	B.b[i] = if RECT_CORNERS then vec2(x + w, y + h) else vec2(w, h)
+	B.num[i] = min(rounding, w / 2, h / 2)
+end
+
+local function line(a: Vector2, b: Vector2, color: Color3, opacity: number, thickness: number): ()
+	local i = push(K_LINE, a, color, opacity)
+	B.b[i] = b
+	B.num[i] = thickness
+end
+
+local function text(x: number, y: number, size: number, color: Color3, str: string): ()
+	local i = push(K_TEXT, vec2(x, y), color, 1)
+	B.num[i] = size
+	B.text[i] = str
+end
+
+local function dot(center: Vector2, radius: number, color: Color3, opacity: number): ()
+	local i = push(K_DOT, center, color, opacity)
+	B.num[i] = radius
+end
+
+local function quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color3, opacity: number): ()
+	local i = push(K_QUAD, a, color, opacity)
+	B.b[i], B.c[i], B.d[i] = b, c, d
+end
+
+local function replay(buf: any, font: number): ()
+	local kind, a, b, color, alpha, num = buf.kind, buf.a, buf.b, buf.color, buf.alpha, buf.num
+	for i = 1, buf.n do
+		local k = kind[i]
+		if k == K_LINE then
+			drawLine(a[i], b[i], color[i], alpha[i], num[i])
+		elseif k == K_RECT then
+			drawRect(a[i], b[i], color[i], alpha[i], num[i])
+		elseif k == K_TEXT then
+			drawText(a[i], font, num[i], color[i], alpha[i], buf.text[i], false)
+		elseif k == K_DOT then
+			drawCircle(a[i], num[i], color[i], 10, alpha[i]) -- sides precede opacity here
+		else
+			drawQuad(a[i], b[i], buf.c[i], buf.d[i], color[i], alpha[i])
+		end
+	end
+end
+
+-- ───────────────────────── Geometry ─────────────────────────
+
+local function findRoot(model: any): any
+	if model:IsA("BasePart") then
+		return model
+	end
+	return model:FindFirstChild("HumanoidRootPart")
+		or model.PrimaryPart
+		or model:FindFirstChild("Torso")
+		or model:FindFirstChild("UpperTorso")
+		or model:FindFirstChild("Head")
+		or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function newSkeleton(): any
+	-- mode: 0 part center, 1 part offset, 2 attachment, 3 skinned bone
+	return { src = {}, mode = {}, off = {}, links = {}, pts = {} }
+end
+
+local function addPoint(skel: any, inst: any, offset: Vector3?): number
+	for i, other in skel.src do
+		if other == inst and skel.off[i] == (offset or false) then
+			return i
+		end
+	end
+	local i = #skel.src + 1
+	skel.src[i] = inst
+	skel.off[i] = offset or false
+	skel.mode[i] = if inst:IsA("Bone") then 3 elseif inst:IsA("Attachment") then 2 elseif offset then 1 else 0
+	return i
+end
+
+local function addLink(skel: any, a: number, b: number): ()
+	table.insert(skel.links, a)
+	table.insert(skel.links, b)
+end
+
+local function rigSkeleton(model: any, rig: any): any
+	local skel = newSkeleton()
+	local links = rig.links
+	local function point(name: string): number?
+		local joint = rig.joints[name]
+		local part = model:FindFirstChild(joint[1])
+		if part == nil then
+			return nil
+		end
+		local fy = joint[2]
+		return addPoint(skel, part, if fy ~= 0 then vec3(0, part.Size.Y * fy, 0) else nil)
+	end
+	for i = 1, #links, 2 do
+		local a, b = point(links[i]), point(links[i + 1])
+		if a and b then
+			addLink(skel, a, b)
+		end
+	end
+	return skel
+end
+
+local function customSkeleton(model: any, spec: { any }): any
+	local skel = newSkeleton()
+	local function point(ref: any): number?
+		local offset: Vector3? = nil
+		if type(ref) == "table" then
+			ref, offset = ref[1], ref[2]
+		end
+		local inst = if type(ref) == "string" then model:FindFirstChild(ref, true) else ref
+		if inst == nil then
+			return nil
+		end
+		return addPoint(skel, inst, offset)
+	end
+	for _, pair in spec do
+		local a, b = point(pair[1]), point(pair[2])
+		if a and b then
+			addLink(skel, a, b)
+		end
+	end
+	return skel
+end
+
+-- Skinned meshes use the Bone hierarchy, other rigs use Motor6D joints.
+local function autoSkeleton(model: any, root: any): any
+	local skel = newSkeleton()
+	local motors = {}
+	local count = 0
+	for _, d in model:GetDescendants() do
+		if d:IsA("Bone") then
+			local parent = d.Parent
+			if parent:IsA("Bone") and count < 48 then
+				count += 1
+				addLink(skel, addPoint(skel, parent), addPoint(skel, d))
+			end
+		elseif d:IsA("Motor6D") then
+			table.insert(motors, d)
+		end
+	end
+	if count == 0 then
+		for _, m in motors do
+			local a, b = m.Part0, m.Part1
+			if a and b and a ~= root and count < 48 then
+				count += 1
+				addLink(skel, addPoint(skel, a), addPoint(skel, b))
+			end
+		end
+	end
+	return skel
+end
+
+local function buildGeometry(t: any): ()
+	local model, opts = t.Model, t.Opts
+	local root = if opts.GetRoot then opts.GetRoot(model, t) else findRoot(model)
+	t.Root = root
+	t.Skel = nil
+	if root == nil then
+		return
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	t.Humanoid = hum
+	local standard = model:FindFirstChild("UpperTorso") ~= nil or model:FindFirstChild("Torso") ~= nil
+	t.Upright = hum ~= nil and standard and opts.GetBox == nil
+
+	if t.Upright then
+		-- Stable humanoid box: independent of animation, tools and accessories.
+		local size = root.Size
+		local r6 = hum.RigType == Enum.HumanoidRigType.R6
+		local head = model:FindFirstChild("Head")
+		t.HalfX, t.HalfZ = size.X, size.Z
+		t.Bottom = -(size.Y / 2 + (if r6 then size.Y else hum.HipHeight))
+		t.Top = if head then max(head.Position.Y - root.Position.Y + head.Size.Y / 2 + 0.2, size.Y) else size.Y * 1.2
+	elseif opts.GetBox == nil then
+		local cf, size
+		if model:IsA("BasePart") then
+			cf, size = model.CFrame, model.Size
+		else
+			cf, size = model:GetBoundingBox()
+		end
+		t.BoxOffset = root.CFrame:ToObjectSpace(cf)
+		t.BoxSize = size
+	end
+
+	local bones = opts.Bones
+	if bones == false or model:IsA("BasePart") then
+		return
+	end
+	if type(bones) == "function" then
+		bones = bones(model, t)
+	end
+	if bones then
+		t.Skel = customSkeleton(model, bones)
+	elseif model:FindFirstChild("UpperTorso") then
+		t.Skel = rigSkeleton(model, RIG_R15)
+	elseif model:FindFirstChild("Torso") and model:FindFirstChild("Left Arm") then
+		t.Skel = rigSkeleton(model, RIG_R6)
+	else
+		t.Skel = autoSkeleton(model, root)
+	end
+end
+
+-- Projects the 8 box corners; returns how many are in front of the camera plus their screen bounds.
+local function projectBox(t: any, cam: any): (number, number, number, number, number)
+	local center: Vector3, right: Vector3, up: Vector3, back: Vector3
+	local hx: number, hy: number, hz: number
+	if t.Upright then
+		local cf = t.Root.CFrame
+		local look = cf.LookVector
+		local flat = vec3(look.X, 0, look.Z)
+		flat = if flat.Magnitude > 0.01 then flat.Unit else vec3(0, 0, -1)
+		right, up, back = vec3(-flat.Z, 0, flat.X), vec3(0, 1, 0), -flat
+		center = cf.Position + vec3(0, (t.Top + t.Bottom) / 2, 0)
+		hx, hy, hz = t.HalfX, (t.Top - t.Bottom) / 2, t.HalfZ
+	else
+		local cf, size
+		if t.Opts.GetBox then
+			cf, size = t.Opts.GetBox(t.Model, t)
+		else
+			cf, size = t.Root.CFrame * t.BoxOffset, t.BoxSize
+		end
+		if cf == nil then
+			return 0, 0, 0, 0, 0
+		end
+		center, right, up, back = cf.Position, cf.RightVector, cf.UpVector, -cf.LookVector
+		hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+	end
+	right, up, back = right * hx, up * hy, back * hz
+
+	local pts, front = t.Pts, 0
+	local x1, y1, x2, y2 = 1e9, 1e9, -1e9, -1e9
+	for i = 1, 8 do
+		local k = (i - 1) % 4
+		local p = center
+			+ (if k == 1 or k == 2 then right else -right)
+			+ (if i > 4 then up else -up)
+			+ (if k >= 2 then back else -back)
+		local v = cam:WorldToViewportPoint(p)
+		if v.Z > 0.1 then
+			front += 1
+			local x, y = v.X, v.Y
+			pts[i] = vec2(x, y)
+			x1, y1, x2, y2 = min(x1, x), min(y1, y), max(x2, x), max(y2, y)
+		else
+			pts[i] = false
+		end
+	end
+	return front, x1, y1, x2, y2
+end
+
+-- ───────────────────────── Drawing ─────────────────────────
+
+local function drawBox3D(t: any, color: Color3): ()
+	local p = t.Pts
+	if p[1] and p[2] and p[3] and p[4] then
+		quad(p[1], p[2], p[3], p[4], color, 0.08)
+	end
+	for pass = 1, 2 do
+		for i = 1, #BOX_EDGES, 2 do
+			local a, b = p[BOX_EDGES[i]], p[BOX_EDGES[i + 1]]
+			if a and b then
+				if pass == 1 then
+					line(a, b, T.Outline, 0.72, 2.8)
+				else
+					line(a, b, color, 1, 1.35)
+				end
+			end
+		end
+	end
+end
+
+local function outlined(x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, color: Color3): ()
+	local a, b, c = vec2(x1, y1), vec2(x2, y2), vec2(x3, y3)
+	line(a, b, T.Outline, 0.75, 3)
+	line(b, c, T.Outline, 0.75, 3)
+	line(a, b, color, 1, 1.4)
+	line(b, c, color, 1, 1.4)
+end
+
+local function drawBoxFlat(x1: number, y1: number, x2: number, y2: number, color: Color3, corner: boolean): ()
+	if corner then
+		local len = min(x2 - x1, y2 - y1) * 0.24
+		outlined(x1, y1 + len, x1, y1, x1 + len, y1, color)
+		outlined(x2 - len, y1, x2, y1, x2, y1 + len, color)
+		outlined(x1, y2 - len, x1, y2, x1 + len, y2, color)
+		outlined(x2 - len, y2, x2, y2, x2, y2 - len, color)
+	else
+		outlined(x1, y1, x2, y1, x2, y2, color)
+		outlined(x2, y2, x1, y2, x1, y1, color)
+	end
+end
+
+local function drawSkeleton(skel: any, cam: any, joints: boolean): ()
+	local src, mode, off, pts = skel.src, skel.mode, skel.off, skel.pts
+	for i = 1, #src do
+		local inst, m = src[i], mode[i]
+		local p: Vector3
+		if m == 0 then
+			p = inst.Position
+		elseif m == 1 then
+			p = inst.CFrame:PointToWorldSpace(off[i])
+		elseif m == 2 then
+			p = inst.WorldPosition
+		else
+			p = inst.TransformedWorldCFrame.Position
+		end
+		local v = cam:WorldToViewportPoint(p)
+		pts[i] = if v.Z > 0.1 then vec2(v.X, v.Y) else false
+	end
+	local links = skel.links
+	for i = 1, #links, 2 do
+		local a, b = pts[links[i]], pts[links[i + 1]]
+		if a and b then
+			line(a, b, T.TextMain, 0.92, 1.5)
+		end
+	end
+	if joints then
+		for i = 1, #src do
+			if pts[i] then
+				dot(pts[i], 1.8, T.White, 1)
+			end
+		end
+	end
+end
+
+local function drawHealth(t: any, pos: string, x1: number, y1: number, x2: number, y2: number): ()
+	local pct, trail = clamp(t.VisHp, 0, 1), clamp(t.TrailHp, 0, 1)
+	local color = HP_COLORS[floor(pct * 100 + 0.5) + 1]
+	if pos == "Left" then
+		local x, h = x1 - 8, y2 - y1
+		rect(x - 1, y1 - 1, 5.5, h + 2, T.Bg, 0.9, 3)
+		rect(x, y2 - h * trail, 3.5, h * trail, T.Trail, 0.45, 2)
+		rect(x, y2 - h * pct, 3.5, h * pct, color, 1, 2)
+	else
+		local y, w = if pos == "Top" then y1 - 8 else y2 + 5, x2 - x1
+		rect(x1 - 1, y - 1, w + 2, 5.5, T.Bg, 0.9, 3)
+		rect(x1, y, w * trail, 3.5, T.Trail, 0.45, 2)
+		rect(x1, y, w * pct, 3.5, color, 1, 2)
+	end
+end
+
+local function drawNameBadge(t: any, cx: number, bottom: number, compact: boolean): ()
+	local dist = t.DistText
+	local dw = textWidth(dist, 11)
+	local nw = if compact then 0 else textWidth(t.NameText, 11)
+	local w = if compact then dw + 14 else nw + dw + 34
+	local x, y = floor(cx - w / 2), floor(bottom - 19)
+	rect(x, y, w, 19, T.Line, 0.95, 6)
+	rect(x + 1, y + 1, w - 2, 17, T.Bg, 0.95, 5)
+	if compact then
+		text(x + 7, y + 4, 11, T.TextDim, dist)
+		return
+	end
+	dot(vec2(x + 9, y + 9.5), 2.4, t.Color, 1)
+	text(x + 15, y + 4, 11, T.TextMain, t.NameText)
+	rect(x + 20 + nw, y + 5, 1, 9, T.Sep, 1, 0)
+	text(x + 26 + nw, y + 4, 11, T.TextDim, dist)
+end
+
+local function drawChip(label: string, color: Color3, cx: number, y: number): ()
+	local w = textWidth(label, 10) + 14
+	local x = floor(cx - w / 2)
+	y = floor(y)
+	rect(x, y, w, 17, color, 0.35, 5)
+	rect(x + 1, y + 1, w - 2, 15, T.Chip, 0.96, 4)
+	text(x + 7, y + 3.5, 10, T.TextSub, label)
+end
+
+local function drawTarget(t: any, cam: any, cfg: any): boolean
+	local front, x1, y1, x2, y2 = projectBox(t, cam)
+	local view = cam.ViewportSize
+	if front == 0 or x2 < 0 or y2 < 0 or x1 > view.X or y1 > view.Y then
+		return false
+	end
+	local opts, dist, color = t.Opts, t.Dist, t.Color
+	local fade = 1
+	if cfg.Fade and dist > opts.FadeStart then
+		local k = min(1, (dist - opts.FadeStart) / max(1, opts.FadeEnd - opts.FadeStart))
+		fade = 1 - k * (1 - opts.FadeMin)
+	end
+	ALPHA, t.Fade = fade, fade
+	local detailed = not cfg.Fade or dist <= opts.DetailDistance
+	local compact = cfg.Fade and dist > opts.CompactDistance
+
+	if cfg.Skeleton and detailed and t.Skel then
+		drawSkeleton(t.Skel, cam, dist <= opts.DetailDistance / 2)
+	end
+	if cfg.Box then
+		if cfg.BoxMode == "3D" and not compact then
+			drawBox3D(t, color)
+		else
+			drawBoxFlat(x1, y1, x2, y2, color, cfg.BoxMode == "Corner")
+		end
+	end
+
+	local topPad, botPad = 7, 7
+	if cfg.Health then
+		drawHealth(t, cfg.HealthPos, x1, y1, x2, y2)
+		if cfg.HealthPos == "Top" then
+			topPad = 14
+		elseif cfg.HealthPos == "Bottom" then
+			botPad = 14
+		end
+	end
+	local cx = (x1 + x2) / 2
+	if cfg.Badges then
+		drawNameBadge(t, cx, y1 - topPad, compact)
+	end
+	if cfg.Weapon and detailed and t.WeaponText then
+		drawChip(t.WeaponText, color, cx, y2 + botPad)
+	end
+	return true
+end
+
+-- ───────────────────────── Target state ─────────────────────────
+
+local function readHealth(t: any): (number, number)
+	local model = t.Model
+	if t.Opts.GetHealth then
+		local hp, maxHp = t.Opts.GetHealth(model, t)
+		return hp or 0, maxHp or 100
+	end
+	local hum = t.Humanoid
+	if hum then
+		return hum.Health, hum.MaxHealth
+	end
+	local hp = model:GetAttribute("Health")
+	if hp == nil then
+		local value = model:FindFirstChild("Health")
+		if value and value:IsA("ValueBase") then
+			hp = (value :: any).Value
+		end
+	end
+	return hp or 100, model:GetAttribute("MaxHealth") or 100
+end
+
+local function refreshInfo(esp: any, t: any, cfg: any): ()
+	local model, player, opts = t.Model, t.Player, t.Opts
+
+	local mate = false
+	if opts.IsTeammate then
+		mate = opts.IsTeammate(model, t) == true
+	elseif player then
+		mate = player.Team ~= nil and player.Team == LocalPlayer.Team
+	end
+	t.Teammate = mate
+	t.Pass = opts.Filter == nil or opts.Filter(model, t) == true
+
+	local name = if opts.GetName then opts.GetName(model, t)
+		else opts.Name or (if player then player.DisplayName else model.Name)
+	t.NameText = tostring(name)
+
+	local weapon: any = nil
+	if opts.GetWeapon then
+		weapon = opts.GetWeapon(model, t)
+	else
+		local tool = model:FindFirstChildOfClass("Tool")
+		weapon = tool and tool.Name
+	end
+	t.WeaponText = if weapon and weapon ~= "" then tostring(weapon) else nil
+
+	local color: any = if opts.GetColor then opts.GetColor(model, t) else nil
+	if color == nil then
+		color = opts.Color
+	end
+	if color == nil and cfg.TeamColor and player and player.Team then
+		color = player.TeamColor.Color
+	end
+	if color == nil then
+		color = if mate then esp.Options.FriendColor
+			elseif player then esp.Options.EnemyColor
+			else esp.Options.NpcColor
+	end
+	t.Color = color
+end
+
+-- Refreshes a record; true when it should be drawn this frame.
+local function prepare(esp: any, t: any, cfg: any, now: number, dt: number, origin: Vector3): boolean
+	local player = t.Player
+	if player then
+		local getCharacter = t.Opts.GetCharacter
+		local character = if getCharacter then getCharacter(player) else player.Character
+		if character ~= t.Model then
+			t.Model = character
+			t.Root, t.GeoAt, t.InfoAt, t.VisHp = nil, 0, 0, nil
+		end
+	end
+	local model = t.Model
+	if model == nil or model.Parent == nil then
+		return false
+	end
+
+	local root = t.Root
+	if now >= t.GeoAt or (root and root.Parent == nil) then
+		buildGeometry(t)
+		root = t.Root
+		t.GeoAt = now + (if root then 1 else 0.25) + t.Jitter
+	end
+	if root == nil then
+		return false
+	end
+
+	local dist = (root.Position - origin).Magnitude
+	if dist > cfg.MaxDistance then
+		return false
+	end
+	if now >= t.InfoAt then
+		refreshInfo(esp, t, cfg)
+		t.InfoAt = now + 0.2 + t.Jitter
+	end
+	if not t.Pass or (cfg.TeamCheck and t.Teammate) then
+		return false
+	end
+
+	local hp, maxHp = readHealth(t)
+	local alive = if t.Opts.IsAlive then t.Opts.IsAlive(model, t) else hp > 0
+	if not alive then
+		t.VisHp = nil
+		return false
+	end
+
+	local pct = if maxHp > 0 then clamp(hp / maxHp, 0, 1) else 1
+	if t.VisHp == nil then
+		t.VisHp, t.TrailHp, t.LastHp, t.HitAt = pct, pct, pct, 0
+	end
+	if pct < t.LastHp then
+		t.HitAt = now
+	end
+	t.LastHp = pct
+	t.VisHp += (pct - t.VisHp) * (1 - exp(-dt * 14))
+	if t.TrailHp < t.VisHp then
+		t.TrailHp = t.VisHp
+	elseif now - t.HitAt > 0.35 then
+		t.TrailHp += (t.VisHp - t.TrailHp) * (1 - exp(-dt * 5))
+	end
+
+	t.Dist = dist
+	local shown = floor(dist * t.Opts.UnitScale + 0.5)
+	if shown ~= t.Shown then
+		t.Shown = shown
+		t.DistText = shown .. t.Opts.Unit
+	end
+	return true
+end
+
+local function farFirst(a: any, b: any): boolean
+	return a.Dist > b.Dist
+end
+
+-- ───────────────────────── Chams ─────────────────────────
+
+local function freeSlot(slot: any): ()
+	slot.Owner.Slot = nil
+	slot.Owner = nil
+	slot.Highlight.Adornee = nil
+	slot.Highlight.Enabled = false
+end
+
+local function newSlot(esp: any): any
+	local highlight = Instance.new("Highlight")
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Enabled = false
+	highlight.Parent = esp.Folder
+	return { Highlight = highlight }
+end
+
+-- The nearest on-screen targets keep a stable Highlight slot.
+local function updateChams(esp: any, enabled: boolean): ()
+	local list, slots = esp.List, esp.Slots
+	local frame = esp.Frame
+	local limit = esp.Options.MaxChams
+	local wanted = 0
+	if enabled then
+		for i = #list, 1, -1 do
+			if wanted >= limit then
+				break
+			end
+			local t = list[i]
+			if t.OnScreen then
+				t.WantFrame = frame
+				wanted += 1
+			end
+		end
+	end
+	for _, slot in slots do
+		if slot.Owner and slot.Owner.WantFrame ~= frame then
+			freeSlot(slot)
+		end
+	end
+	if wanted == 0 then
+		return
+	end
+
+	local free = 1
+	for i = #list, 1, -1 do
+		local t = list[i]
+		if t.WantFrame ~= frame then
+			continue
+		end
+		local slot = t.Slot
+		if slot == nil then
+			while slots[free] and slots[free].Owner do
+				free += 1
+			end
+			if slots[free] == nil then
+				slots[free] = newSlot(esp)
+			end
+			slot = slots[free]
+			slot.Owner, t.Slot = t, slot
+			slot.Color, slot.Fade = nil, nil
+			slot.Highlight.Enabled = true
+		end
+		local h = slot.Highlight
+		if h.Adornee ~= t.Model then
+			h.Adornee = t.Model
+		end
+		if slot.Color ~= t.Color then
+			slot.Color = t.Color
+			h.FillColor, h.OutlineColor = t.Color, t.Color
+		end
+		if slot.Fade == nil or abs(slot.Fade - t.Fade) > 0.02 then
+			slot.Fade = t.Fade
+			h.FillTransparency = 1 - (1 - t.Opts.FillTransparency) * t.Fade
+			h.OutlineTransparency = 1 - (1 - t.Opts.OutlineTransparency) * t.Fade
+		end
+	end
+end
+
+-- ───────────────────────── Instance ─────────────────────────
+
+function ESP.new(opts: any?): any
+	local o: any = if opts then table.clone(opts) else {}
+	for key, value in OPTION_DEFAULTS do
+		if o[key] == nil then
+			o[key] = value
+		end
+	end
+
+	local prefix: string = o.Prefix or "ESP_"
+	local flags: any = o.Flags or {}
+	local keys: { [string]: string } = {}
+	for name, default in FLAG_DEFAULTS do
+		local key = prefix .. name
+		keys[name] = key
+		if flags[key] == nil then
+			local custom = o.Defaults and o.Defaults[name]
+			flags[key] = if custom ~= nil then custom else default
+		end
+	end
+
+	-- Re-executing a script replaces the previous instance with the same prefix.
+	local shared: any = if env.getgenv then env.getgenv() else _G
+	local slotName = "__IAMPR1MEESP_" .. prefix
+	if shared[slotName] then
+		shared[slotName]:unload()
+	end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "IAMPR1MEESP"
+	folder.Parent = (env.gethui and env.gethui()) or CoreGui
+
+	local esp = setmetatable({
+		Options = o,
+		Flags = flags,
+		Keys = keys,
+		Config = {},
+		Targets = {},
+		List = {},
+		Slots = {},
+		Connections = {},
+		Folder = folder,
+		Font = o.Font or DEFAULT_FONT,
+		ZIndex = o.ZIndex or 90,
+		Front = newBuffer(),
+		Back = newBuffer(),
+		Paint = nil,
+		Frame = 0,
+		Added = 0,
+		LastAt = os.clock(),
+		SharedName = slotName,
+		Alive = true,
+	}, ESP)
+	shared[slotName] = esp
+	return esp
+end
+
+function ESP:get(name: string): any
+	return self.Flags[self.Keys[name]]
+end
+
+function ESP:set(name: string, value: any): ()
+	self.Flags[self.Keys[name]] = value
+end
+
+function ESP:_insert(key: any, model: any, player: any, opts: any): any
+	self.Added += 1
+	local t = {
+		Model = model, Player = player, Opts = opts,
+		Jitter = (self.Added % 10) * 0.013, -- spreads refreshes across frames
+		GeoAt = 0, InfoAt = 0, Fade = 1, Pts = table.create(8, false),
+	}
+	self.Targets[key] = t
+	return t
+end
+
+function ESP:_options(overrides: any?): any
+	if overrides == nil then
+		return self.Options
+	end
+	return setmetatable(table.clone(overrides), { __index = self.Options })
+end
+
+function ESP:add(model: Instance, overrides: any?): any
+	return self:_insert(model, model, nil, self:_options(overrides))
+end
+
+function ESP:remove(key: any): ()
+	local t = self.Targets[key]
+	if t and t.Slot then
+		freeSlot(t.Slot)
+	end
+	self.Targets[key] = nil
+end
+
+function ESP:addPlayers(overrides: any?): ()
+	local opts = self:_options(overrides)
+	local function added(player: any): ()
+		if player ~= LocalPlayer then
+			self:_insert(player, nil, player, opts)
+		end
+	end
+	for _, player in Players:GetPlayers() do
+		added(player)
+	end
+	table.insert(self.Connections, Players.PlayerAdded:Connect(added))
+	table.insert(self.Connections, Players.PlayerRemoving:Connect(function(player)
+		self:remove(player)
+	end))
+end
+
+function ESP:addFolder(folder: any, overrides: any?): ()
+	local opts = self:_options(overrides)
+	local deep = opts.Deep == true
+	local function added(child: any): ()
+		local valid = child:IsA("Model") or child:IsA("BasePart")
+		if deep then
+			valid = child:IsA("Model") and child:FindFirstChildOfClass("Humanoid") ~= nil
+		end
+		if valid and child ~= LocalPlayer.Character and not Players:GetPlayerFromCharacter(child) then
+			self:_insert(child, child, nil, opts)
+		end
+	end
+	local function removed(child: any): ()
+		self:remove(child)
+	end
+	for _, child in if deep then folder:GetDescendants() else folder:GetChildren() do
+		added(child)
+	end
+	if deep then
+		-- Deferred so a new model's Humanoid has time to parent.
+		table.insert(self.Connections, folder.DescendantAdded:Connect(function(d)
+			local model = if d:IsA("Humanoid") then d.Parent else d
+			if model and model:IsA("Model") and self.Targets[model] == nil then
+				task.defer(added, model)
+			end
+		end))
+		table.insert(self.Connections, folder.DescendantRemoving:Connect(removed))
+	else
+		table.insert(self.Connections, folder.ChildAdded:Connect(added))
+		table.insert(self.Connections, folder.ChildRemoved:Connect(removed))
+	end
+end
+
+-- PreRender: world reads, user callbacks, layout.
+function ESP:update(): ()
+	if not self.Alive then
+		return
+	end
+	local now = os.clock()
+	local dt = min(now - self.LastAt, 0.1)
+	self.LastAt = now
+	self.Frame += 1
+
+	local cfg, flags = self.Config, self.Flags
+	for name, key in self.Keys do
+		cfg[name] = flags[key]
+	end
+
+	B = self.Back
+	B.n = 0
+	local list = self.List
+	table.clear(list)
+
+	local cam: any = workspace.CurrentCamera
+	if cfg.Enabled and cam then
+		local origin = cam.CFrame.Position
+		for _, t in self.Targets do
+			if prepare(self, t, cfg, now, dt, origin) then
+				table.insert(list, t)
+			end
+		end
+		table.sort(list, farFirst)
+		for _, t in list do
+			t.OnScreen = drawTarget(t, cam, cfg)
+		end
+	end
+	updateChams(self, cfg.Enabled and cfg.Chams)
+
+	self.Back, self.Front = self.Front, self.Back
+end
+
+function ESP:render(): ()
+	if not self.Alive or self.Paint then
+		return
+	end
+	self.Paint = Immediate.GetPaint(self.ZIndex):Connect(function()
+		replay(self.Front, self.Font)
+	end)
+end
+
+function ESP:start(): ()
+	if self.Started or not self.Alive then
+		return
+	end
+	self.Started = true
+	table.insert(self.Connections, RunService.PreRender:Connect(function()
+		self:update()
+	end))
+	self:render()
+end
+
+function ESP:menu(tab: any): ()
+	local function toggle(label: string, name: string): ()
+		tab:toggle({ Name = label, Flag = self.Keys[name], Store = self.Flags })
+	end
+	-- Single choice: a proxy Store maps each chip to "flag == value", so no extra flags are created.
+	local function choice(label: string, name: string, values: { string }): ()
+		local items = {}
+		for i, value in values do
+			items[i] = { Name = value, Flag = value }
+		end
+		tab:dropdown({
+			Name = label,
+			Layout = "chips",
+			Accordion = self.Keys.Enabled, -- shared: opening one list closes the other
+			Items = items,
+			Store = setmetatable({}, {
+				__index = function(_, value)
+					return self:get(name) == value
+				end,
+				__newindex = function(_, value, on)
+					if on then
+						self:set(name, value)
+					end
+				end,
+			}),
+		})
+	end
+	toggle("ESP", "Enabled")
+	toggle("Team check", "TeamCheck")
+	toggle("Team colors", "TeamColor")
+	toggle("Box", "Box")
+	choice("Box mode", "BoxMode", { "3D", "2D", "Corner" })
+	toggle("Health bar", "Health")
+	choice("Health position", "HealthPos", { "Left", "Top", "Bottom" })
+	toggle("Badges", "Badges")
+	toggle("Weapon", "Weapon")
+	toggle("Skeleton", "Skeleton")
+	toggle("Chams", "Chams")
+	toggle("Distance fade", "Fade")
+	tab:slider({
+		Name = "Max distance", Flag = self.Keys.MaxDistance, Store = self.Flags,
+		Min = 100, Max = 5000, Step = 100, Suffix = " st",
+	})
+end
+
+function ESP:unload(): ()
+	if not self.Alive then
+		return
+	end
+	self.Alive = false
+	for _, connection in self.Connections do
+		connection:Disconnect()
+	end
+	table.clear(self.Connections)
+	if self.Paint then
+		self.Paint:Disconnect()
+		self.Paint = nil
+	end
+	self.Folder:Destroy()
+	table.clear(self.Targets)
+	table.clear(self.List)
+	table.clear(self.Slots)
+	local shared: any = if env.getgenv then env.getgenv() else _G
+	if shared[self.SharedName] == self then
+		shared[self.SharedName] = nil
+	end
+end
+
+return ESP
