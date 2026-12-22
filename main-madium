@@ -1,0 +1,1510 @@
+--!strict
+--!optimize 2
+--[[ IAMPR1MEUI 3.0: immediate-mode menu + HUD for Madium (DrawingImmediate).
+local UI = loadstring(game:HttpGet("<raw url>"))()
+local ui = UI.new({ Title = "MENU", Key = "RightShift" }) -- KeyLabel, Flags, X, Y, Width, Stat|Stats={{Label,Value=fn}}, Mute, BlockOver, Font, ZIndex
+local RunService = game:GetService("RunService")
+RunService.PreRender:Connect(function() ui:update() end) -- input, layout, animation, callbacks
+ui:render() -- once: attaches to DrawingImmediate.GetPaint(ZIndex); repeated calls are no-ops
+
+local tab = ui:tab("Main")  -- common: Name, Flag, Default, Store, Gap, Show(), OnChange(value, flag)
+tab:toggle({ Name, Flag })  -- Key, KeyLabel, Get(), Set(v), Swatch (Color3|fn), OnSwatch(el)
+tab:slider({ Name, Flag, Min = 0, Max = 100 })  -- Step (10), Suffix, Format(v), Compact, Get, Set
+tab:action({ Name, Callback = fn })             -- Button ("Run"), Key
+tab:input({ Name, Flag })                       -- Placeholder, MaxLen, OnSubmit(text)
+tab:dropdown({ Name, Items = { { Name, Flag, Default, Swatch, Callback } } }) -- All, Layout="chips", Accordion, MaxLabel; OnChange(flag, on)
+tab:foldout({ Name })                           -- Accordion; add children: el.Fold:slider{...}
+tab:section({ Title, Divider = true })
+tab:note({ Lines = { "text" } })                -- Before; Lines may be mutated live
+local hud = ui:hud({ Title = "HUD", Mode = "horizontal" }) -- "vertical" or fn; X, Y, Show(), Rate (0.1)
+hud:item("Time", function() return os.date("%X") end) -- value or fn; booleans show ON/OFF; opts: { Show = fn }
+hud:setMode("vertical")                         -- HUD is draggable only while the menu is open
+ui:destroy() ]]
+
+local UI: any = {}
+UI.__index = UI
+UI.Version = "3.0.0-madium"
+
+local env: any = getfenv()
+local cloneRef: (any) -> any = env.cloneref or function(o: any): any
+	return o
+end
+local UIS: any = cloneRef(game:GetService("UserInputService"))
+local CAS: any = cloneRef(game:GetService("ContextActionService"))
+local HttpService: any = cloneRef(game:GetService("HttpService"))
+
+local vec2 = Vector2.new
+local floor, max, min, clamp = math.floor, math.max, math.min, math.clamp
+local sin, cos = math.sin, math.cos
+
+local Immediate: any = env.DrawingImmediate
+local drawRect = Immediate.FilledRectangle
+local drawText = Immediate.Text
+local drawTriangle = Immediate.FilledTriangle
+
+local DEFAULT_FONT: number = 1 -- Drawing.Fonts.System
+-- true: FilledRectangle(top_left, bottom_right); false: FilledRectangle(top_left, size)
+local RECT_CORNERS = true
+
+local T = table.freeze({
+	Bg = Color3.fromRGB(15, 15, 17),
+	Divider = Color3.fromRGB(26, 26, 30),
+	TextMain = Color3.fromRGB(255, 255, 255),
+	TextRow = Color3.fromRGB(166, 166, 172),
+	TextOff = Color3.fromRGB(94, 94, 101),
+	TextDim = Color3.fromRGB(72, 72, 78),
+	Chip = Color3.fromRGB(23, 23, 26),
+	Track = Color3.fromRGB(26, 26, 30),
+	PillBg = Color3.fromRGB(28, 28, 32),
+	PillLine = Color3.fromRGB(60, 60, 66),
+	PillBgOff = Color3.fromRGB(20, 20, 23),
+	PillLineOff = Color3.fromRGB(38, 38, 43),
+	Knob = Color3.fromRGB(245, 245, 247),
+	KnobOff = Color3.fromRGB(96, 96, 104),
+	White = Color3.new(1, 1, 1),
+})
+UI.Theme = T
+
+local HEADER_H = 38
+local TAB_H = 26
+local ROW_H = 28
+local DROP_ROW_H = 24
+local DROP_GAP = 1
+local CHIP_H = 22
+local CHIP_GAP = 4
+local DROP_TOP_GAP = 6
+local KEY_POLL = 0.03
+local STAT_RATE = 0.1
+local NO_CLIP = 1e9
+local SINK_PRIORITY = 10000
+
+local EMPTY_KEYS: { [string]: boolean } = table.freeze({})
+local DIGITS = { "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine" }
+
+local MOUSE_BUTTONS: { [string]: any } = table.freeze({
+	MouseButton1 = Enum.UserInputType.MouseButton1,
+	MouseButton2 = Enum.UserInputType.MouseButton2,
+	MouseButton3 = Enum.UserInputType.MouseButton3,
+})
+
+-- Alternative spellings of Enum.KeyCode names.
+local KEY_ALIASES: { [string]: any } = {
+	Enter = { "Return", "KeypadEnter" },
+	LShift = "LeftShift", RShift = "RightShift",
+	Shift = { "LeftShift", "RightShift" },
+	Control = { "LeftControl", "RightControl" },
+	Alt = { "LeftAlt", "RightAlt" },
+}
+
+-- Windows virtual-key codes, so numeric key specs keep working.
+local VK_NAMES: { [number]: any } = {
+	[0x01] = "MouseButton1", [0x02] = "MouseButton2", [0x04] = "MouseButton3",
+	[0x08] = "Backspace", [0x09] = "Tab", [0x0D] = { "Return", "KeypadEnter" },
+	[0x10] = KEY_ALIASES.Shift, [0x11] = KEY_ALIASES.Control, [0x12] = KEY_ALIASES.Alt,
+	[0x13] = "Pause", [0x14] = "CapsLock", [0x1B] = "Escape", [0x20] = "Space",
+	[0x21] = "PageUp", [0x22] = "PageDown", [0x23] = "End", [0x24] = "Home",
+	[0x25] = "Left", [0x26] = "Up", [0x27] = "Right", [0x28] = "Down",
+	[0x2D] = "Insert", [0x2E] = "Delete",
+	[0x6A] = "KeypadMultiply", [0x6B] = "KeypadPlus", [0x6D] = "KeypadMinus",
+	[0x6E] = "KeypadPeriod", [0x6F] = "KeypadDivide",
+	[0xA0] = "LeftShift", [0xA1] = "RightShift", [0xA2] = "LeftControl", [0xA3] = "RightControl",
+	[0xA4] = "LeftAlt", [0xA5] = "RightAlt",
+	[0xBA] = "Semicolon", [0xBB] = "Equals", [0xBC] = "Comma", [0xBD] = "Minus",
+	[0xBE] = "Period", [0xBF] = "Slash", [0xC0] = "Backquote", [0xDB] = "LeftBracket",
+	[0xDC] = "BackSlash", [0xDD] = "RightBracket", [0xDE] = "Quote",
+}
+for i = 0, 25 do
+	VK_NAMES[65 + i] = string.char(65 + i)
+end
+for i = 0, 9 do
+	local name = DIGITS[i + 1]
+	VK_NAMES[48 + i] = name
+	VK_NAMES[96 + i] = "Keypad" .. name
+	KEY_ALIASES[tostring(i)] = { name, "Keypad" .. name }
+end
+for i = 1, 12 do
+	VK_NAMES[0x6F + i] = "F" .. i
+end
+table.freeze(KEY_ALIASES)
+table.freeze(VK_NAMES)
+
+-- ───────────────────────── Helpers ─────────────────────────
+
+-- True when a key (name, VK code, Enum.KeyCode or list of them) is in the pressed set.
+local function keyDown(keys: { [string]: boolean }, spec: any): boolean
+	local kind = typeof(spec)
+	if kind == "number" then
+		spec = VK_NAMES[spec]
+	elseif kind == "string" then
+		spec = KEY_ALIASES[spec] or spec
+	elseif kind == "EnumItem" then
+		spec = spec.Name
+	end
+	if type(spec) == "table" then
+		for _, one in spec do
+			if keyDown(keys, one) then
+				return true
+			end
+		end
+		return false
+	end
+	return spec ~= nil and keys[spec] == true
+end
+
+-- Short display name of a key spec.
+local function keyLabel(spec: any): string
+	if typeof(spec) == "EnumItem" then
+		spec = spec.Name
+	end
+	if type(spec) == "table" then
+		for _, one in spec do
+			if type(one) == "string" then
+				return one
+			end
+		end
+		return "?"
+	end
+	if type(spec) == "number" then
+		return string.format("0x%02X", spec)
+	end
+	if spec == "RightShift" then
+		return "RShift"
+	elseif spec == "LeftShift" then
+		return "LShift"
+	end
+	return tostring(spec)
+end
+
+local function inRect(px: number, py: number, x: number, y: number, w: number, h: number): boolean
+	return px >= x and px <= x + w and py >= y and py <= y + h
+end
+
+local widthCache: { [string]: number } = {}
+local widthCount = 0
+
+-- Estimated text width from glyph classes (cached; needs no drawing API).
+local function textWidth(s: string, size: number): number
+	local units = widthCache[s]
+	if units == nil then
+		local sum = 0
+		for i = 1, #s do
+			local b = string.byte(s, i)
+			if b >= 0x80 and b < 0xC0 then
+				continue
+			end
+			local c = string.sub(s, i, i)
+			if string.find("iIl.,:;'|!", c, 1, true) then
+				sum += 0.28
+			elseif string.find("fjrt()[] ", c, 1, true) then
+				sum += 0.34
+			elseif string.find("mwMW", c, 1, true) then
+				sum += 0.82
+			elseif b >= 65 and b <= 90 then
+				sum += 0.64
+			else
+				sum += 0.52
+			end
+		end
+		if widthCount >= 512 then
+			table.clear(widthCache)
+			widthCount = 0
+		end
+		widthCache[s] = sum
+		widthCount += 1
+		units = sum
+	end
+	return (units :: number) * size
+end
+
+-- ───────────────────────── Animation ─────────────────────────
+
+local NOW = os.clock()
+
+local function outQuint(p: number): number
+	local q = 1 - p
+	return 1 - q * q * q * q * q
+end
+
+local function outBack(p: number): number
+	local q = p - 1
+	return 1 + 2.4 * q * q * q + 1.4 * q * q
+end
+
+-- Time-based tween per (map, key). The first sighting snaps, later target changes animate.
+local function anim(map: any, key: any, target: number, dur: number, ease: ((number) -> number)?): number
+	local s = map[key]
+	if s == nil then
+		map[key] = { from = target, to = target, t0 = 0, v = target }
+		return target
+	end
+	if s.to ~= target then
+		s.from = s.v
+		s.to = target
+		s.t0 = NOW
+	end
+	if s.t0 ~= 0 then
+		local p = (NOW - s.t0) / dur
+		if p >= 1 then
+			s.v = target
+			s.t0 = 0
+		else
+			s.v = s.from + (target - s.from) * (ease or outQuint)(max(p, 0))
+		end
+	end
+	return s.v
+end
+
+-- Allocates a new Color3 only while a transition is in progress.
+local function mix(a: Color3, b: Color3, t: number): Color3
+	if t <= 0 then
+		return a
+	elseif t >= 1 then
+		return b
+	end
+	return a:Lerp(b, t)
+end
+
+local function newMap(): any
+	return setmetatable({}, { __mode = "k" })
+end
+
+-- ───────────────────────── Command buffer ─────────────────────────
+-- update() records primitives and hit regions; the paint callback only replays them.
+
+local K_RECT, K_TEXT, K_CENTER, K_TRI = 1, 2, 3, 4
+
+local function newBuffer(): any
+	return {
+		n = 0, kind = {}, x1 = {}, y1 = {}, x2 = {}, y2 = {}, x3 = {}, y3 = {},
+		a = {}, b = {}, c = {}, color = {}, alpha = {}, round = {}, text = {}, size = {},
+		hn = 0, hkind = {}, hx = {}, hy = {}, hw = {}, hh = {}, hel = {}, hitem = {},
+	}
+end
+
+local B: any = nil -- buffer being recorded
+local ALPHA = 1 -- opacity multiplier
+local DY = 0 -- vertical offset (pane transition)
+local CLIP = NO_CLIP -- primitives below this line are skipped (fold animation)
+local MX, MY = -1e9, -1e9 -- cursor relative to the panel being recorded
+
+local function rect(x: number, y: number, w: number, h: number, color: Color3, opacity: number?, rounding: number?): ()
+	if y + h > CLIP or w <= 0 or h <= 0 then
+		return
+	end
+	local i = B.n + 1
+	B.n = i
+	B.kind[i] = K_RECT
+	B.x1[i], B.y1[i] = x, y + DY
+	B.x2[i], B.y2[i] = w, h
+	B.color[i] = color
+	B.alpha[i] = (opacity or 1) * ALPHA
+	B.round[i] = rounding or 0
+end
+
+local function text(x: number, y: number, size: number, color: Color3, str: string, center: boolean?): ()
+	if y + size > CLIP then
+		return
+	end
+	local i = B.n + 1
+	B.n = i
+	B.kind[i] = if center then K_CENTER else K_TEXT
+	B.x1[i], B.y1[i] = x, y + DY
+	B.color[i] = color
+	B.alpha[i] = ALPHA
+	B.text[i] = str
+	B.size[i] = size
+end
+
+local function triangle(x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, color: Color3): ()
+	if max(y1, y2, y3) > CLIP then
+		return
+	end
+	local i = B.n + 1
+	B.n = i
+	B.kind[i] = K_TRI
+	B.x1[i], B.y1[i] = x1, y1 + DY
+	B.x2[i], B.y2[i] = x2, y2 + DY
+	B.x3[i], B.y3[i] = x3, y3 + DY
+	B.color[i] = color
+	B.alpha[i] = ALPHA
+end
+
+-- Native rounded rectangle, cut at the fold clip line.
+local function round(x: number, y: number, w: number, h: number, r: number, color: Color3, opacity: number?): ()
+	h = min(h, CLIP - y)
+	rect(x, y, w, h, color, opacity, max(0, min(r, w / 2, h / 2)))
+end
+
+local function hit(kind: string, x: number, y: number, w: number, h: number, el: any, item: any): ()
+	if y + h > CLIP then
+		return
+	end
+	local i = B.hn + 1
+	B.hn = i
+	B.hkind[i] = kind
+	B.hx[i] = x
+	B.hy[i] = y + DY
+	B.hw[i] = w
+	B.hh[i] = h
+	B.hel[i] = el
+	B.hitem[i] = item
+end
+
+local function hovering(x: number, y: number, w: number, h: number): boolean
+	return MY <= CLIP and inRect(MX, MY, x, y + DY, w, h)
+end
+
+-- Converts recorded numbers to screen-space Vector2 once per update, so painting allocates nothing.
+local function bake(buf: any, ox: number, oy: number, fade: number): ()
+	local kind, a, b, c, alpha = buf.kind, buf.a, buf.b, buf.c, buf.alpha
+	local x1, y1, x2, y2 = buf.x1, buf.y1, buf.x2, buf.y2
+	for i = 1, buf.n do
+		local k = kind[i]
+		local x, y = ox + x1[i], oy + y1[i]
+		a[i] = vec2(x, y)
+		if k == K_RECT then
+			b[i] = if RECT_CORNERS then vec2(x + x2[i], y + y2[i]) else vec2(x2[i], y2[i])
+		elseif k == K_TRI then
+			b[i] = vec2(ox + x2[i], oy + y2[i])
+			c[i] = vec2(ox + buf.x3[i], oy + buf.y3[i])
+		end
+		alpha[i] *= fade
+	end
+end
+
+local function replay(buf: any, font: number): ()
+	local kind, a, b, color, alpha = buf.kind, buf.a, buf.b, buf.color, buf.alpha
+	for i = 1, buf.n do
+		local k = kind[i]
+		if k == K_RECT then
+			drawRect(a[i], b[i], color[i], alpha[i], buf.round[i])
+		elseif k == K_TRI then
+			drawTriangle(a[i], b[i], buf.c[i], color[i], alpha[i])
+		else
+			drawText(a[i], font, buf.size[i], color[i], alpha[i], buf.text[i], k == K_CENTER)
+		end
+	end
+end
+
+-- ───────────────────────── Values ─────────────────────────
+
+-- Queues a callback; it runs at the end of the current ui:update().
+local function push(ui: any, fn: any, a: any, b: any): ()
+	local q = ui.Queue
+	local n = q.n + 1
+	q.n = n
+	q.fn[n] = fn
+	q.a[n] = a
+	q.b[n] = b
+end
+
+local function getValue(ui: any, el: any): any
+	if el.Get ~= nil then
+		return el.Get()
+	end
+	local store = el.Store or ui.Flags
+	return store[el.Flag]
+end
+
+local function setValue(ui: any, el: any, value: any): ()
+	if el.Set ~= nil then
+		el.Set(value)
+	else
+		local store = el.Store or ui.Flags
+		store[el.Flag] = value
+	end
+	if el.OnChange ~= nil then
+		push(ui, el.OnChange, value, el.Flag)
+	end
+end
+
+local function swatchOf(el: any): Color3?
+	local s = el.Swatch
+	if type(s) == "function" then
+		return s()
+	end
+	return s
+end
+
+local function isOpen(ui: any, el: any): boolean
+	if el.Accordion ~= nil then
+		return ui.Accordion[el.Accordion] == el
+	end
+	return ui.Open[el] == true
+end
+
+local function toggleOpen(ui: any, el: any): ()
+	local open = isOpen(ui, el)
+	if el.Accordion ~= nil then
+		ui.Accordion[el.Accordion] = if open then nil else el
+	else
+		ui.Open[el] = not open
+	end
+end
+
+local function blur(ui: any): ()
+	if ui.Focus ~= nil then
+		ui.Focus = nil
+		ui.BlockWant = false
+	end
+end
+
+local function focus(ui: any, el: any): ()
+	ui.Focus = el
+	ui.FocusAt = NOW
+	ui.TypeDown = {}
+	ui.BackDown = false
+	ui.EnterDown = true
+	ui.EscDown = true
+	ui.BlockWant = true
+end
+
+-- ───────────────────────── Controls (layout) ─────────────────────────
+
+local layoutElement: any
+
+local function toggleRow(ui: any, key: any, x: number, y: number, w: number, h: number, label: string, on: boolean, swatch: Color3?): ()
+	local A = ui.Anim
+	local hov = anim(A.Hover, key, if hovering(x, y, w, h) then 1 else 0, 0.14)
+	if hov > 0 then
+		round(x, y, w, h, 6, T.White, 0.025 * hov)
+	end
+	local target = if on then 1 else 0
+	local s = anim(A.State, key, target, 0.2)
+	local k = anim(A.Knob, key, target, 0.22, outBack)
+	local labelX = x + 10
+	if swatch then
+		rect(x + 10, y + h / 2 - 3, 6, 6, swatch)
+		labelX = x + 22
+	end
+	text(labelX, y + h / 2 - 6, 13, mix(T.TextOff, T.TextRow, s), label)
+	local px, py = x + w - 42, y + (h - 18) / 2
+	round(px, py, 32, 18, 5, mix(T.PillLineOff, T.PillLine, s))
+	round(px + 1, py + 1, 30, 16, 4, mix(T.PillBgOff, T.PillBg, s))
+	round(px + 4 + 14 * k, py + 4, 10, 10, 3, mix(T.KnobOff, T.Knob, s))
+end
+
+local function layoutToggle(ui: any, el: any, ux: number, yo: number, uw: number): number
+	local x, w = ux + 8, uw - 16
+	toggleRow(ui, el, x, yo, w, ROW_H, el.Label, getValue(ui, el) == true, swatchOf(el))
+	hit("toggle", x, yo, w, ROW_H, el, nil)
+	if el.OnSwatch ~= nil and el.Swatch ~= nil then
+		hit("swatch", x, yo, 22, ROW_H, el, nil)
+	end
+	return yo + ROW_H + el.Gap
+end
+
+local function layoutAction(ui: any, el: any, ux: number, yo: number, uw: number): number
+	local x, w = ux + 8, uw - 16
+	text(x + 10, yo + ROW_H / 2 - 6, 13, T.TextRow, el.Label)
+	local bw, bh = 64, 18
+	local bx, by = x + w - bw - 10, yo + (ROW_H - bh) / 2
+	local hov = anim(ui.Anim.Hover, el, if hovering(bx, by, bw, bh) then 1 else 0, 0.14)
+	round(bx, by, bw, bh, 5, T.PillLine)
+	round(bx + 1, by + 1, bw - 2, bh - 2, 4, mix(T.PillBg, T.PillLine, hov))
+	text(bx + bw / 2, by + 3, 12, T.TextMain, el.Button, true)
+	hit("action", bx, by, bw, bh, el, nil)
+	return yo + ROW_H + el.Gap
+end
+
+local function layoutInput(ui: any, el: any, ux: number, yo: number, uw: number): number
+	local store = el.Store or ui.Flags
+	local value: string = if type(store[el.Flag]) == "string" then store[el.Flag] else ""
+	local focused = ui.Focus == el
+	local bx, by, bw, bh = ux + 18, yo + 2, uw - 36, ROW_H - 4
+	if focused then
+		ui.FocusAt = NOW
+	end
+	local f = anim(ui.Anim.State, el, if focused then 1 else 0, 0.18)
+	round(bx, by, bw, bh, 5, mix(T.PillLineOff, T.PillLine, f))
+	round(bx + 1, by + 1, bw - 2, bh - 2, 4, T.PillBg)
+	local shown = value
+	local color = T.TextMain
+	if value == "" and not focused then
+		shown = el.Placeholder
+		color = T.TextOff
+	end
+	if #shown > 34 then
+		shown = string.sub(shown, -34)
+	end
+	if focused and floor(NOW * 2) % 2 == 0 then
+		shown ..= "|"
+	end
+	text(bx + 8, by + 4, 13, color, shown)
+	hit("input", bx, by, bw, bh, el, nil)
+	return yo + ROW_H + el.Gap
+end
+
+local function layoutSlider(ui: any, el: any, ux: number, yo: number, uw: number): number
+	local x, w = ux + 8, uw - 16
+	local value: number = getValue(ui, el) or el.Min
+	local shown: string
+	if el.Format ~= nil then
+		shown = el.Format(value)
+	else
+		if el._value ~= value then
+			el._value = value
+			el._text = (if el.Step < 1 then string.format("%.1f", value) else tostring(floor(value))) .. el.Suffix
+		end
+		shown = el._text
+	end
+
+	local compact = el.Compact == true
+	local trackY: number
+	if compact then
+		local cw = max(52, textWidth(shown, 11) + 14)
+		text(x + 10, yo + 3, 12, T.TextRow, el.Name)
+		round(x + w - 10 - cw, yo + 2, cw, 15, 4, T.Chip)
+		text(x + w - 10 - cw / 2, yo + 3, 11, T.TextMain, shown, true)
+		trackY = yo + 28
+	else
+		local cw = max(45, textWidth(shown, 11) + 14)
+		text(x + 10, yo + 9, 12, T.TextRow, el.Name)
+		round(x + w - 10 - cw, yo + 8, cw, 16, 4, T.Chip)
+		text(x + w - 10 - cw / 2, yo + 10, 11, T.TextMain, shown, true)
+		trackY = yo + 43
+	end
+
+	local tx, tw = x + 10, w - 20
+	local drag = anim(ui.Anim.State, el, if ui.SliderActive == el then 1 else 0, 0.15)
+	local span = el.Max - el.Min
+	local frac = if span ~= 0 then clamp((value - el.Min) / span, 0, 1) else 0
+	local fill = floor(tw * frac)
+	round(tx, trackY - 2, tw, 4, 2, T.Track)
+	if fill >= 4 then
+		round(tx, trackY - 2, fill, 4, 2, mix(T.PillLine, T.Knob, drag))
+	end
+	local size = 10 + 2 * drag
+	round(tx + fill - size / 2, trackY - size / 2, size, size, 3, T.Knob)
+	hit("slider", tx - 6, trackY - 10, tw + 12, 20, el, nil)
+	return yo + (if compact then 38 else 65) + el.Gap
+end
+
+local function layoutSection(el: any, ux: number, yo: number, uw: number): number
+	if el.Divider then
+		rect(ux + 12, yo, uw - 24, 1, T.Divider)
+		text(ux + 18, yo + 12, 11, T.TextDim, el.Title)
+		return yo + 30
+	end
+	text(ux + 18, yo + 2, 11, T.TextDim, el.Title)
+	return yo + 20
+end
+
+local function layoutNote(el: any, ux: number, yo: number): number
+	yo += el.Before
+	local lines: { string } = el.Lines
+	for i, line in lines do
+		text(ux + 18, yo + (i - 1) * 14, 11, T.TextDim, line)
+	end
+	return yo + #lines * 14 + 6
+end
+
+local function foldHeader(ui: any, el: any, x: number, y: number, w: number, countText: string, p: number): ()
+	local over = hovering(x, y, w, ROW_H)
+	local hov = anim(ui.Anim.Hover, el, if over or isOpen(ui, el) then 1 else 0, 0.14)
+	if hov > 0 then
+		round(x, y, w, ROW_H, 6, T.Chip, hov)
+	end
+	text(x + 10, y + ROW_H / 2 - 6, 13, T.TextMain, el.Name)
+	text(x + w - 38, y + ROW_H / 2 - 6, 12, T.TextDim, countText, true)
+	-- arrow rotates from "right" to "down"
+	local cx, cy = x + w - 16, y + ROW_H / 2
+	local c, s = cos(p * math.pi / 2), sin(p * math.pi / 2)
+	triangle(cx - 3 * c + 5 * s, cy - 3 * s - 5 * c, cx - 3 * c - 5 * s, cy - 3 * s + 5 * c, cx + 3 * c, cy + 3 * s, T.Knob)
+	hit("fold", x, y, w, ROW_H, el, nil)
+end
+
+local function dropdownBody(ui: any, el: any, ux: number, yo: number, uw: number, onCount: number, flagged: number): number
+	local items: { any } = el.Items
+	local store = el.Store or ui.Flags
+	local chips = el.Layout == "chips"
+	yo += DROP_TOP_GAP
+
+	if el.All ~= nil and flagged > 0 then
+		local x, w = ux + 16, uw - 32
+		toggleRow(ui, items, x, yo, w, DROP_ROW_H, el.All, onCount == flagged, T.White)
+		hit("all", x, yo, w, DROP_ROW_H, el, onCount ~= flagged)
+		yo += DROP_ROW_H + DROP_GAP + (if chips then 2 else 0)
+	end
+
+	if chips then
+		local A = ui.Anim
+		local cw = (uw - 32 - CHIP_GAP) / 2
+		for i, item in items do
+			local cx = ux + 16 + ((i - 1) % 2) * (cw + CHIP_GAP)
+			local cy = yo + floor((i - 1) / 2) * (CHIP_H + CHIP_GAP)
+			local label: string = item.Name
+			if #label > el.MaxLabel then
+				label = string.sub(label, 1, el.MaxLabel - 1) .. "."
+			end
+			local hov = anim(A.Hover, item, if hovering(cx, cy, cw, CHIP_H) then 1 else 0, 0.14)
+			round(cx, cy, cw, CHIP_H, 5, mix(T.Chip, T.PillLine, hov))
+			if item.Flag ~= nil then
+				local s = anim(A.State, item, if store[item.Flag] == true then 1 else 0, 0.18)
+				round(cx + 8, cy + CHIP_H / 2 - 3, 6, 6, 2, mix(T.PillLineOff, T.Knob, s))
+				text(cx + 20, cy + CHIP_H / 2 - 6, 11, mix(T.TextOff, T.TextRow, s), label)
+				hit("item", cx, cy, cw, CHIP_H, el, item)
+			else
+				text(cx + 10, cy + CHIP_H / 2 - 6, 11, T.TextRow, label)
+				hit("itemCallback", cx, cy, cw, CHIP_H, el, item)
+			end
+		end
+		return yo + floor((#items + 1) / 2) * (CHIP_H + CHIP_GAP) + 4
+	end
+
+	for _, item in items do
+		local x, w = ux + 16, uw - 32
+		local on = item.Flag ~= nil and store[item.Flag] == true
+		toggleRow(ui, item, x, yo, w, DROP_ROW_H, item.Name, on, swatchOf(item))
+		hit(if item.Flag ~= nil then "item" else "itemCallback", x, yo, w, DROP_ROW_H, el, item)
+		yo += DROP_ROW_H + DROP_GAP
+	end
+	return yo + 4
+end
+
+-- Dropdown (items) and foldout (controls) share the animated collapsing body.
+local function layoutFold(ui: any, el: any, ux: number, yo: number, uw: number): number
+	local p = anim(ui.Anim.Open, el, if isOpen(ui, el) then 1 else 0, 0.24)
+	local dropdown = el.Kind == "dropdown"
+	local onCount, flagged = 0, 0
+	local countText: string
+	if dropdown then
+		local store = el.Store or ui.Flags
+		for _, item in el.Items do
+			if item.Flag ~= nil then
+				flagged += 1
+				if store[item.Flag] == true then
+					onCount += 1
+				end
+			end
+		end
+		local size = #el.Items
+		local key = if flagged > 0 then onCount * 4096 + size else -size - 1
+		if el._countKey ~= key then
+			el._countKey = key
+			el._count = if flagged > 0 then `{onCount}/{size}` else tostring(size)
+		end
+		countText = el._count
+	else
+		countText = tostring(#el.Fold.Elements)
+	end
+
+	foldHeader(ui, el, ux + 8, yo, uw - 16, countText, p)
+	yo += ROW_H
+	if p <= 0.001 then
+		return yo + el.Gap
+	end
+
+	local alpha, clip = ALPHA, CLIP
+	local shownH: number = (el._full or 0) * p
+	ALPHA = alpha * p
+	CLIP = min(clip, yo + shownH + 0.5)
+	local bottom: number
+	if dropdown then
+		bottom = dropdownBody(ui, el, ux, yo, uw, onCount, flagged)
+	else
+		bottom = yo + 4
+		for _, child in el.Fold.Elements do
+			bottom = layoutElement(ui, child, ux + 8, bottom, uw - 16)
+		end
+		bottom += 4
+	end
+	ALPHA, CLIP = alpha, clip
+	el._full = bottom - yo
+	return yo + shownH + el.Gap
+end
+
+layoutElement = function(ui: any, el: any, ux: number, yo: number, uw: number): number
+	if el.Show ~= nil and not el.Show() then
+		return yo
+	end
+	local kind = el.Kind
+	if kind == "toggle" then
+		return layoutToggle(ui, el, ux, yo, uw)
+	elseif kind == "slider" then
+		return layoutSlider(ui, el, ux, yo, uw)
+	elseif kind == "action" then
+		return layoutAction(ui, el, ux, yo, uw)
+	elseif kind == "input" then
+		return layoutInput(ui, el, ux, yo, uw)
+	elseif kind == "dropdown" or kind == "foldout" then
+		return layoutFold(ui, el, ux, yo, uw)
+	elseif kind == "section" then
+		return layoutSection(el, ux, yo, uw)
+	end
+	return layoutNote(el, ux, yo)
+end
+
+local function panel(w: number, h: number, r: number, border: Color3): ()
+	round(0, 0, w, h, r, border)
+	round(1, 1, w - 2, h - 2, r - 1, T.Bg)
+end
+
+-- Records the whole window into the back buffer, then swaps it to the front.
+local function layoutMenu(ui: any): ()
+	local buf = ui.Back
+	buf.n, buf.hn = 0, 0
+	B, ALPHA, DY, CLIP = buf, 1, 0, NO_CLIP
+	if ui.Visible then
+		MX, MY = ui.Input.mx - ui.X, ui.Input.my - ui.Y
+	else
+		MX, MY = -1e9, -1e9
+	end
+	local uw: number = ui.Width
+	local A = ui.Anim
+
+	-- background slots are reserved first and rewritten once the height is known
+	panel(uw, ui.PanelH, 10, T.Divider)
+
+	rect(16, 16, 10, 10, T.White, 0.12)
+	round(18, 18, 6, 6, 2, T.White)
+	text(30, 14, 13, T.TextMain, ui.Title)
+	text(31, 14, 13, T.TextMain, ui.Title) -- second pass = bolder title
+	local closeHov = anim(A.Hover, A, if hovering(uw - 30, 10, 22, 22) then 1 else 0, 0.15)
+	if closeHov > 0 then
+		round(uw - 30, 10, 22, 22, 5, T.Chip, closeHov)
+	end
+	text(uw - 19, 14, 14, mix(T.TextDim, T.White, closeHov), "x", true)
+	hit("close", uw - 30, 10, 22, 22, nil, nil)
+
+	local tabs: { any } = ui.Tabs
+	local count = #tabs
+	if count > 0 then
+		ui.TabIndex = clamp(ui.TabIndex, 1, count)
+		local gap = 4
+		local tabW = (uw - 16 - gap * (count - 1)) / count
+		local ix = anim(A.Indicator, ui, 8 + (ui.TabIndex - 1) * (tabW + gap), 0.24)
+		round(ix, HEADER_H, tabW, TAB_H, 6, T.PillLineOff)
+		round(ix + 1, HEADER_H + 1, tabW - 2, TAB_H - 2, 5, T.Chip)
+		for i, tab in tabs do
+			local tx = 8 + (i - 1) * (tabW + gap)
+			local active = ui.TabIndex == i
+			local s = anim(A.State, tab, if active then 1 else 0, 0.18)
+			local hov = anim(A.Hover, tab, if not active and hovering(tx, HEADER_H, tabW, TAB_H) then 1 else 0, 0.14)
+			text(tx + tabW / 2, HEADER_H + TAB_H / 2 - 6, 12, mix(mix(T.TextOff, T.TextRow, hov), T.TextMain, s), tab.Name, true)
+			hit("tab", tx, HEADER_H, tabW, TAB_H, nil, i)
+		end
+	end
+
+	local yo: number = HEADER_H + TAB_H + 8
+	if count > 0 then
+		local pane = outQuint(clamp((NOW - ui.PaneAt) / 0.2, 0, 1))
+		ALPHA, DY = pane, 4 * (1 - pane)
+		for _, el in tabs[ui.TabIndex].Elements do
+			yo = layoutElement(ui, el, 0, yo, uw)
+		end
+		ALPHA, DY = 1, 0
+	end
+	yo += 6
+
+	rect(12, yo, uw - 24, 1, T.Divider)
+	local stats: { any }? = ui.Stats
+	if stats ~= nil then
+		local sx = 18
+		for i, s in stats do
+			text(sx, yo + 11, 11, T.TextDim, s.Label)
+			sx += textWidth(s.Label, 11) + 6
+			local v: string = ui.StatText[i] or ""
+			text(sx, yo + 11, 11, T.TextRow, v)
+			sx += textWidth(v, 11) + 14
+		end
+	end
+	local keyX = uw - 18 - textWidth(ui.MenuKeyLabel, 11)
+	text(keyX - 32, yo + 11, 11, T.TextDim, "Hide:")
+	text(keyX, yo + 11, 11, T.TextMain, ui.MenuKeyLabel)
+
+	ui.PanelH = floor(yo + 32 + 0.5)
+	local used = buf.n
+	buf.n = 0
+	panel(uw, ui.PanelH, 10, T.Divider)
+	buf.n = used
+	bake(buf, ui.X, ui.Y - 6 * (1 - ui.Alpha), ui.Alpha)
+
+	ui.Back = ui.Front
+	ui.Front = buf
+end
+
+-- ───────────────────────── HUD ─────────────────────────
+
+local Hud: any = {}
+Hud.__index = Hud
+
+-- HUD field: label, value or function; opts = { Show = fn }.
+function Hud:item(label: string, value: any, opts: any?): any
+	local item = { Label = label, Value = value, Show = if opts then opts.Show else nil, _text = "", _on = true }
+	table.insert(self.Items, item)
+	self.SampleAt = -math.huge
+	return item
+end
+
+-- "horizontal", "vertical" or a function returning one of them.
+function Hud:setMode(mode: any): ()
+	self.Mode = mode
+	self.SampleAt = -math.huge
+end
+
+local function formatValue(v: any): string
+	if type(v) == "function" then
+		v = v()
+	end
+	if v == nil then
+		return ""
+	elseif type(v) == "boolean" then
+		return if v then "ON" else "OFF"
+	end
+	return tostring(v)
+end
+
+-- Runs user functions at hud.Rate, never from the paint callback.
+local function sampleHud(hud: any): ()
+	if NOW - hud.SampleAt < hud.Rate then
+		return
+	end
+	hud.SampleAt = NOW
+	hud.Shown = hud.Show == nil or not not hud.Show()
+	local mode = hud.Mode
+	if type(mode) == "function" then
+		mode = mode()
+	end
+	hud.Vertical = mode == "vertical"
+	for _, item in hud.Items do
+		item._on = item.Show == nil or not not item.Show()
+		if item._on then
+			item._text = formatValue(item.Value)
+		end
+	end
+end
+
+local function layoutHud(ui: any, hud: any): ()
+	local buf = hud.Back
+	buf.n, buf.hn = 0, 0
+	B, ALPHA, DY, CLIP = buf, 1, 0, NO_CLIP
+	if hud.Shown then
+		local title: string = hud.Title
+		local w, h = 0, 28
+		local rows = 0
+		if hud.Vertical then
+			w = max(170, textWidth(title, 12) + 70)
+			for _, item in hud.Items do
+				if item._on then
+					rows += 1
+					w = max(w, textWidth(item.Label, 11) + textWidth(item._text, 11) + 48)
+				end
+			end
+			w = floor(w + 0.5)
+			h = 39 + rows * 17
+		else
+			w = 25 + textWidth(title, 12)
+			for _, item in hud.Items do
+				if item._on then
+					w += 21 + textWidth(item.Label, 12) + textWidth(item._text, 12)
+					if item.Label ~= "" and item._text ~= "" then
+						w += 5
+					end
+				end
+			end
+			w = floor(w + 12.5)
+		end
+		hud.W, hud.H = w, h
+
+		local input = ui.Input
+		local over = ui.Visible and inRect(input.mx, input.my, hud.X, hud.Y, w, h)
+		local can = anim(ui.Anim.State, hud, if ui.Visible then 1 else 0, 0.2)
+		local hov = anim(ui.Anim.Hover, hud, if over then 1 else 0, 0.2)
+		panel(w, h, 8, mix(mix(T.Divider, T.PillLineOff, can), T.PillLine, hov))
+
+		local dotY = if hud.Vertical then 13 else 11
+		rect(10, dotY - 2, 10, 10, T.White, 0.12)
+		round(12, dotY, 6, 6, 2, T.White)
+
+		if hud.Vertical then
+			text(25, 10, 12, T.TextMain, title)
+			text(26, 10, 12, T.TextMain, title)
+			text(w - 34, 11, 10, T.TextDim, "HUD")
+			rect(12, 29, w - 24, 1, T.Divider)
+			local y = 35
+			for _, item in hud.Items do
+				if item._on then
+					text(12, y, 11, T.TextRow, item.Label)
+					text(w - 12 - textWidth(item._text, 11), y, 11, T.TextDim, item._text)
+					y += 17
+				end
+			end
+		else
+			text(25, 8, 12, T.TextMain, title)
+			text(26, 8, 12, T.TextMain, title)
+			local x = 25 + textWidth(title, 12)
+			for _, item in hud.Items do
+				if item._on then
+					rect(x + 10, 8, 1, 12, T.Divider)
+					x += 21
+					text(x, 8, 12, T.TextDim, item.Label)
+					x += textWidth(item.Label, 12)
+					if item.Label ~= "" and item._text ~= "" then
+						x += 5
+					end
+					text(x, 8, 12, T.TextRow, item._text)
+					x += textWidth(item._text, 12)
+				end
+			end
+		end
+	end
+	bake(buf, hud.X, hud.Y, 1)
+	hud.Back = hud.Front
+	hud.Front = buf
+end
+
+-- ───────────────────────── Tabs ─────────────────────────
+
+local Tab: any = {}
+Tab.__index = Tab
+
+function Tab:_add(kind: string, o: any): any
+	local ui = self.Ui
+	o.Kind = kind
+	o.Gap = o.Gap or 0
+	local name: string? = o.Name
+	if name ~= nil then
+		o.Label = if o.Key ~= nil then `{name} [{o.KeyLabel or keyLabel(o.Key)}]` else name
+	end
+	local store = o.Store or ui.Flags
+	if o.Flag ~= nil and store[o.Flag] == nil then
+		if kind == "slider" then
+			store[o.Flag] = o.Default or o.Min
+		elseif kind == "input" then
+			store[o.Flag] = o.Default or ""
+		else
+			store[o.Flag] = o.Default == true
+		end
+	end
+	if o.Items ~= nil then
+		for _, item in o.Items do
+			if item.Flag ~= nil and store[item.Flag] == nil then
+				store[item.Flag] = item.Default == true
+			end
+		end
+	end
+	if o.Key ~= nil then
+		o.KeyWasDown = false
+		table.insert(ui.Hotkeys, o)
+	end
+	table.insert(self.Elements, o)
+	return o
+end
+
+function Tab:toggle(o: any): any
+	return self:_add("toggle", o)
+end
+
+function Tab:action(o: any): any
+	o.Button = o.Button or "Run"
+	return self:_add("action", o)
+end
+
+function Tab:input(o: any): any
+	o.Placeholder = o.Placeholder or o.Name or ""
+	return self:_add("input", o)
+end
+
+function Tab:slider(o: any): any
+	o.Step = o.Step or 10
+	o.Suffix = o.Suffix or ""
+	return self:_add("slider", o)
+end
+
+function Tab:section(o: any): any
+	return self:_add("section", o)
+end
+
+function Tab:note(o: any): any
+	o.Before = o.Before or 0
+	return self:_add("note", o)
+end
+
+function Tab:dropdown(o: any): any
+	o.MaxLabel = o.MaxLabel or 19
+	return self:_add("dropdown", o)
+end
+
+function Tab:foldout(o: any): any
+	o.Fold = setmetatable({ Name = o.Name, Ui = self.Ui, Elements = {} }, Tab)
+	return self:_add("foldout", o)
+end
+
+-- ───────────────────────── Window ─────────────────────────
+
+local function newQueue(): any
+	return { n = 0, fn = {}, a = {}, b = {} }
+end
+
+function UI.new(opts: any): any
+	local stats: { any }? = opts.Stats
+	if stats == nil and opts.Stat ~= nil then
+		stats = { opts.Stat }
+	end
+	return setmetatable({
+		Title = opts.Title or "MENU",
+		Flags = opts.Flags or {},
+		Tabs = {},
+		TabIndex = 1,
+		X = opts.X or 200,
+		Y = opts.Y or 100,
+		Width = opts.Width or 290,
+		PanelH = 320,
+		Visible = true,
+		MenuKey = opts.Key or "RightShift",
+		MenuKeyLabel = opts.KeyLabel or keyLabel(opts.Key or "RightShift"),
+		Stats = stats,
+		StatsAt = -math.huge,
+		StatText = {},
+		Font = opts.Font or DEFAULT_FONT,
+		ZIndex = opts.ZIndex or 100,
+		Paint = nil,
+		Keys = {},
+		ActionName = "IAMPR1MEUI_" .. HttpService:GenerateGUID(false),
+		Mute = opts.Mute,
+		BlockOver = opts.BlockOver == true,
+		Alive = true,
+		Active = false,
+		Dragging = false,
+		DragDX = 0,
+		DragDY = 0,
+		SliderActive = nil,
+		Open = {},
+		Accordion = {},
+		Hotkeys = {},
+		MenuKeyWasDown = false,
+		Input = { mx = 0, my = 0, down = false, pressed = false },
+		Focus = nil,
+		FocusAt = 0,
+		TypeDown = {},
+		BackDown = false,
+		BackAt = 0,
+		EnterDown = true,
+		EscDown = true,
+		BlockWant = false,
+		BlockLevel = 0,
+		ViewW = 0,
+		ViewH = 0,
+		ViewAt = -math.huge,
+		KeysAt = -math.huge,
+		Alpha = 0,
+		PaneAt = -math.huge,
+		Hud = nil,
+		Front = newBuffer(),
+		Back = newBuffer(),
+		Queue = newQueue(),
+		Spare = newQueue(),
+		Anim = {
+			Hover = newMap(), State = newMap(), Knob = newMap(),
+			Open = newMap(), Indicator = newMap(), Menu = newMap(),
+		},
+	}, UI)
+end
+
+function UI:tab(name: string): any
+	local tab = setmetatable({ Name = name, Ui = self, Elements = {} }, Tab)
+	table.insert(self.Tabs, tab)
+	return tab
+end
+
+-- Creates the persistent overlay (or returns the existing one).
+function UI:hud(opts: any?): any
+	if self.Hud ~= nil then
+		return self.Hud
+	end
+	local o: any = opts or {}
+	local hud = setmetatable({
+		Title = o.Title or self.Title,
+		Mode = o.Mode or "horizontal",
+		X = o.X or 18,
+		Y = o.Y or 18,
+		W = 0,
+		H = 0,
+		Show = o.Show,
+		Shown = false,
+		Vertical = false,
+		Rate = o.Rate or STAT_RATE,
+		SampleAt = -math.huge,
+		Items = {},
+		Dragging = false,
+		DragDX = 0,
+		DragDY = 0,
+		Front = newBuffer(),
+		Back = newBuffer(),
+	}, Hud)
+	self.Hud = hud
+	return hud
+end
+
+-- Sinks game input: 0 = nothing, 1 = mouse, 2 = mouse and keyboard.
+local function setBlock(ui: any, level: number): ()
+	if level == ui.BlockLevel then
+		return
+	end
+	if ui.BlockLevel > 0 then
+		CAS:UnbindAction(ui.ActionName)
+	end
+	ui.BlockLevel = level
+	if level == 0 then
+		return
+	end
+	local inputs: { any } = {
+		Enum.UserInputType.MouseButton1, Enum.UserInputType.MouseButton2, Enum.UserInputType.MouseWheel,
+	}
+	if level == 2 then
+		table.insert(inputs, Enum.UserInputType.Keyboard)
+	end
+	CAS:BindActionAtPriority(ui.ActionName, function()
+		return Enum.ContextActionResult.Sink
+	end, false, SINK_PRIORITY, table.unpack(inputs))
+end
+
+function UI:destroy(): ()
+	self.Alive = false
+	self.Focus = nil
+	self.BlockWant = false
+	if self.Paint ~= nil then
+		self.Paint:Disconnect()
+		self.Paint = nil
+	end
+	setBlock(self, 0)
+end
+
+-- ───────────────────────── Input ─────────────────────────
+
+local TYPE_KEYS: { any } = {}
+do
+	local function add(id: string, ch: string, specs: { any }): ()
+		table.insert(TYPE_KEYS, { id = id, ch = ch, specs = specs })
+	end
+	for i = 0, 9 do
+		add("d" .. i, tostring(i), { DIGITS[i + 1], "Keypad" .. DIGITS[i + 1] })
+	end
+	add("minus", "-", { "Minus", "KeypadMinus" })
+	add("dot", ".", { "Period", "KeypadPeriod" })
+	add("comma", ",", { "Comma" })
+	add("space", " ", { "Space" })
+end
+table.freeze(TYPE_KEYS)
+local KEYS_BACK = "Backspace"
+local KEYS_ENTER = "Enter"
+local KEYS_ESC = "Escape"
+
+local function typeKeys(ui: any, keys: { [string]: boolean }): ()
+	local el = ui.Focus
+	local store = el.Store or ui.Flags
+	local value: string = if type(store[el.Flag]) == "string" then store[el.Flag] else ""
+	local changed = false
+	for _, k in TYPE_KEYS do
+		local pressed = keyDown(keys, k.specs)
+		if pressed and ui.TypeDown[k.id] ~= true and #value < (el.MaxLen or 48) then
+			value ..= k.ch
+			changed = true
+		end
+		ui.TypeDown[k.id] = pressed
+	end
+	if keyDown(keys, KEYS_BACK) then
+		if not ui.BackDown or NOW >= ui.BackAt then
+			ui.BackAt = NOW + (if ui.BackDown then 0.05 else 0.4)
+			ui.BackDown = true
+			value = string.sub(value, 1, -2)
+			changed = true
+		end
+	else
+		ui.BackDown = false
+	end
+	if changed then
+		store[el.Flag] = value
+	end
+	local enter = keyDown(keys, KEYS_ENTER)
+	if enter and not ui.EnterDown then
+		if el.OnSubmit ~= nil then
+			push(ui, el.OnSubmit, value, nil)
+		end
+		blur(ui)
+	end
+	ui.EnterDown = enter
+	local esc = keyDown(keys, KEYS_ESC)
+	if esc and not ui.EscDown then
+		blur(ui)
+	end
+	ui.EscDown = esc
+end
+
+-- Snapshot of held keys and mouse buttons; empty while unfocused or typing in a Roblox TextBox.
+local function readKeys(ui: any, active: boolean): { [string]: boolean }
+	if not active or UIS:GetFocusedTextBox() ~= nil then
+		return EMPTY_KEYS
+	end
+	local keys = ui.Keys
+	table.clear(keys)
+	for _, input in UIS:GetKeysPressed() do
+		keys[input.KeyCode.Name] = true
+	end
+	for name, button in MOUSE_BUTTONS do
+		if UIS:IsMouseButtonPressed(button) then
+			keys[name] = true
+		end
+	end
+	return keys
+end
+
+local function pollKeys(ui: any, active: boolean): ()
+	if NOW - ui.KeysAt < KEY_POLL then
+		return
+	end
+	ui.KeysAt = NOW
+	local keys = readKeys(ui, active)
+	local menuDown = keyDown(keys, ui.MenuKey)
+	if menuDown and not ui.MenuKeyWasDown then
+		ui.Visible = not ui.Visible
+	end
+	ui.MenuKeyWasDown = menuDown
+	if ui.Focus ~= nil then
+		typeKeys(ui, keys)
+	end
+	for _, el in ui.Hotkeys do
+		local pressed = keyDown(keys, el.Key)
+		if pressed and not el.KeyWasDown and ui.Focus == nil then
+			if el.Kind == "toggle" then
+				setValue(ui, el, getValue(ui, el) ~= true)
+			elseif el.Callback ~= nil then
+				push(ui, el.Callback, nil, nil)
+			end
+		end
+		el.KeyWasDown = pressed
+	end
+end
+
+-- Applies a click to the topmost hit region of the frame currently on screen.
+local function click(ui: any, mx: number, my: number): ()
+	local buf = ui.Front
+	local x, y = mx - ui.X, my - ui.Y
+	local found: number? = nil
+	for i = buf.hn, 1, -1 do
+		if inRect(x, y, buf.hx[i], buf.hy[i], buf.hw[i], buf.hh[i]) then
+			found = i
+			break
+		end
+	end
+	local kind: string? = if found then buf.hkind[found] else nil
+	local el: any = if found then buf.hel[found] else nil
+	local item: any = if found then buf.hitem[found] else nil
+
+	if ui.Focus ~= nil and not (kind == "input" and el == ui.Focus) then
+		blur(ui)
+	end
+
+	if kind == nil then
+		if y <= HEADER_H then
+			ui.Dragging = true
+			ui.DragDX, ui.DragDY = x, y
+		end
+	elseif kind == "toggle" then
+		setValue(ui, el, getValue(ui, el) ~= true)
+	elseif kind == "swatch" then
+		push(ui, el.OnSwatch, el, nil)
+	elseif kind == "action" then
+		if el.Callback ~= nil then
+			push(ui, el.Callback, nil, nil)
+		end
+	elseif kind == "slider" then
+		ui.SliderActive = el
+		ui.SliderX = buf.hx[found :: number] + 6
+		ui.SliderW = buf.hw[found :: number] - 12
+	elseif kind == "input" then
+		if ui.Focus ~= el then
+			focus(ui, el)
+		end
+	elseif kind == "fold" then
+		toggleOpen(ui, el)
+	elseif kind == "all" then
+		local store = el.Store or ui.Flags
+		for _, one in el.Items do
+			if one.Flag ~= nil then
+				store[one.Flag] = item
+			end
+		end
+		if el.OnChange ~= nil then
+			push(ui, el.OnChange, nil, item)
+		end
+	elseif kind == "item" then
+		local store = el.Store or ui.Flags
+		local on = store[item.Flag] ~= true
+		store[item.Flag] = on
+		if el.OnChange ~= nil then
+			push(ui, el.OnChange, item.Flag, on)
+		end
+	elseif kind == "itemCallback" then
+		if item.Callback ~= nil then
+			push(ui, item.Callback, item, nil)
+		end
+	elseif kind == "tab" then
+		if ui.TabIndex ~= item then
+			ui.TabIndex = item
+			ui.PaneAt = NOW
+		end
+	elseif kind == "close" then
+		ui.Visible = false
+	end
+end
+
+local function dragTo(ui: any, target: any, mx: number, my: number, w: number, h: number): ()
+	local x, y = mx - target.DragDX, my - target.DragDY
+	if ui.ViewW > 0 then
+		x = clamp(x, 0, max(0, ui.ViewW - w))
+		y = clamp(y, 0, max(0, ui.ViewH - h))
+	end
+	target.X, target.Y = x, y
+end
+
+local function handleMouse(ui: any, active: boolean): ()
+	local input = ui.Input
+	local mouse = UIS:GetMouseLocation()
+	local mx: number, my: number = mouse.X, mouse.Y
+	local down: boolean = active and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+	if down and ui.Mute ~= nil and ui.Mute() then
+		down = false
+	end
+	local pressed = down and not input.down
+	input.mx, input.my, input.down, input.pressed = mx, my, down, pressed
+
+	local hud = ui.Hud
+	if not down or not ui.Visible then
+		ui.Dragging = false
+		ui.SliderActive = nil
+		if hud ~= nil then
+			hud.Dragging = false
+		end
+		return
+	end
+
+	if pressed then
+		if inRect(mx, my, ui.X, ui.Y, ui.Width, ui.PanelH) then
+			click(ui, mx, my)
+		else
+			blur(ui)
+			if hud ~= nil and hud.Shown and inRect(mx, my, hud.X, hud.Y, hud.W, hud.H) then
+				hud.Dragging = true
+				hud.DragDX, hud.DragDY = mx - hud.X, my - hud.Y
+			end
+		end
+	end
+
+	if ui.Dragging then
+		dragTo(ui, ui, mx, my, ui.Width, ui.PanelH)
+	elseif hud ~= nil and hud.Dragging then
+		dragTo(ui, hud, mx, my, hud.W, hud.H)
+	end
+
+	local el = ui.SliderActive
+	if el ~= nil then
+		local rel = clamp((mx - ui.X - ui.SliderX) / ui.SliderW, 0, 1)
+		local value = floor((el.Min + rel * (el.Max - el.Min)) / el.Step + 0.5) * el.Step
+		value = clamp(floor(value * 1000 + 0.5) / 1000, el.Min, el.Max)
+		if value ~= getValue(ui, el) then
+			setValue(ui, el, value)
+		end
+	end
+end
+
+-- Runs queued callbacks. Buffers are swapped so callbacks can queue new ones.
+local function flush(ui: any): ()
+	local q = ui.Queue
+	local n = q.n
+	if n == 0 then
+		return
+	end
+	ui.Queue = ui.Spare
+	ui.Spare = q
+	q.n = 0
+	for i = 1, n do
+		local fn, a, b = q.fn[i], q.a[i], q.b[i]
+		q.fn[i], q.a[i], q.b[i] = nil, nil, nil
+		fn(a, b)
+	end
+end
+
+-- ───────────────────────── Frame ─────────────────────────
+
+-- PreRender: input, animation, layout, user functions and callbacks.
+function UI:update(): ()
+	if not self.Alive then
+		return
+	end
+	NOW = os.clock()
+	local active: boolean = env.iswindowactive()
+	self.Active = active
+	if self.Focus ~= nil and (not self.Visible or NOW - self.FocusAt > 0.4) then
+		blur(self)
+	end
+
+	if NOW - self.ViewAt >= 1 then
+		self.ViewAt = NOW
+		local cam = workspace.CurrentCamera
+		if cam ~= nil then
+			local vp = cam.ViewportSize
+			self.ViewW, self.ViewH = vp.X, vp.Y
+		end
+	end
+
+	handleMouse(self, active)
+	pollKeys(self, active)
+
+	self.Alpha = anim(self.Anim.Menu, self, if self.Visible then 1 else 0, 0.22)
+	if self.Visible or self.Alpha > 0.01 then
+		local stats: { any }? = self.Stats
+		if stats ~= nil and NOW - self.StatsAt >= STAT_RATE then
+			self.StatsAt = NOW
+			for i, s in stats do
+				self.StatText[i] = formatValue(s.Value)
+			end
+		end
+		layoutMenu(self)
+	end
+
+	local hud = self.Hud
+	if hud ~= nil then
+		sampleHud(hud)
+		layoutHud(self, hud)
+	end
+
+	if self.BlockOver then
+		local input = self.Input
+		local over = self.Visible and active and (
+			inRect(input.mx, input.my, self.X, self.Y, self.Width, self.PanelH)
+			or (hud ~= nil and hud.Shown and inRect(input.mx, input.my, hud.X, hud.Y, hud.W, hud.H))
+		)
+		self.BlockWant = self.Focus ~= nil or over
+	end
+	setBlock(self, if self.Focus ~= nil then 2 elseif self.BlockWant then 1 else 0)
+
+	flush(self)
+end
+
+-- Paint callback: replays recorded primitives. No world reads, no user code, no state changes.
+local function paint(ui: any): ()
+	if not ui.Alive then
+		return
+	end
+	local hud = ui.Hud
+	if hud ~= nil then
+		replay(hud.Front, ui.Font)
+	end
+	if ui.Alpha > 0.01 then
+		replay(ui.Front, ui.Font)
+	end
+end
+
+-- Attaches painting to Madium's paint signal (DrawingImmediate is only valid inside it).
+function UI:render(): ()
+	if not self.Alive or self.Paint ~= nil then
+		return
+	end
+	self.Paint = Immediate.GetPaint(self.ZIndex):Connect(function()
+		paint(self)
+	end)
+end
+
+return UI
