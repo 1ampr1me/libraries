@@ -356,6 +356,8 @@ end
 
 -- Converts recorded numbers to screen-space Vector2 once per update, so painting allocates nothing.
 local function bake(buf: any, ox: number, oy: number, fade: number): ()
+	-- snap the origin to whole pixels: fractional positions blur text
+	ox, oy = floor(ox + 0.5), floor(oy + 0.5)
 	local kind, a, b, c, alpha = buf.kind, buf.a, buf.b, buf.c, buf.alpha
 	local x1, y1, x2, y2 = buf.x1, buf.y1, buf.x2, buf.y2
 	for i = 1, buf.n do
