@@ -761,7 +761,6 @@ local function layoutMenu(ui: any): ()
 	rect(16, 16, 10, 10, T.White, 0.12)
 	round(18, 18, 6, 6, 2, T.White)
 	text(30, 14, 13, T.TextMain, ui.Title)
-	text(31, 14, 13, T.TextMain, ui.Title) -- second pass = bolder title
 	local closeHov = anim(A.Hover, A, if hovering(uw - 30, 10, 22, 22) then 1 else 0, 0.15)
 	if closeHov > 0 then
 		round(uw - 30, 10, 22, 22, 5, T.Chip, closeHov)
@@ -921,7 +920,6 @@ local function layoutHud(ui: any, hud: any): ()
 
 		if hud.Vertical then
 			text(25, 10, 12, T.TextMain, title)
-			text(26, 10, 12, T.TextMain, title)
 			text(w - 34, 11, 10, T.TextDim, "HUD")
 			rect(12, 29, w - 24, 1, T.Divider)
 			local y = 35
@@ -934,7 +932,6 @@ local function layoutHud(ui: any, hud: any): ()
 			end
 		else
 			text(25, 8, 12, T.TextMain, title)
-			text(26, 8, 12, T.TextMain, title)
 			local x = 25 + textWidth(title, 12)
 			for _, item in hud.Items do
 				if item._on then
